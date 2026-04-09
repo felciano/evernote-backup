@@ -1,11 +1,14 @@
+import functools
 import logging
 import sys
-import traceback
-from typing import Optional
+from pathlib import Path
+from ssl import SSLError
+from typing import Any, Callable, Optional
 
 import click
 from click_option_group import MutuallyExclusiveOptionGroup, optgroup
 from evernote.edam.error.ttypes import EDAMErrorCode, EDAMSystemException
+from thrift.Thrift import TApplicationException
 
 from evernote_backup import cli_app, config_defaults
 from evernote_backup.cli_app_click_util import (
@@ -15,40 +18,33 @@ from evernote_backup.cli_app_click_util import (
     group_options,
 )
 from evernote_backup.cli_app_util import ProgramTerminatedError
-from evernote_backup.log_util import get_time_txt, init_logging, init_logging_format
+from evernote_backup.log_util import get_time_txt, init_logging
 from evernote_backup.version import __version__
-
-logger = logging.getLogger()
-
 
 opt_user = click.option(
     "--user",
     "-u",
-    help="Account email or username.",
+    help="Account email or username (works only for Yinxiang).",
 )
 
 opt_password = click.option(
     "--password",
     "-p",
-    help="Account password.",
-)
-
-opt_oauth = click.option(
-    "--oauth",
-    is_flag=True,
-    help=(
-        "OAuth login flow."
-        " Use this if you signed up for Evernote with Google or Apple account."
-        " (Ignores '--user' and '--password' when used."
-        " Doesn't work for Yinxiang.)"
-    ),
+    help="Account password (works only for Yinxiang).",
 )
 
 opt_oauth_port = click.option(
     "--oauth-port",
     default=config_defaults.OAUTH_LOCAL_PORT,
     show_default=True,
-    help="OAuth local server port. (Advanced option, use with --oauth.)",
+    help="OAuth local server port. (Advanced option, ignored for Yinxiang.)",
+)
+
+opt_oauth_host = click.option(
+    "--oauth-host",
+    default=config_defaults.OAUTH_HOST,
+    show_default=True,
+    help="OAuth local server host. (Advanced option, ignored for Yinxiang.)",
 )
 
 opt_token = click.option(
@@ -56,7 +52,16 @@ opt_token = click.option(
     "-t",
     help=(
         "Manually provide authentication token to use with Evernote API."
-        " (Advanced option, ignores '--user', '--password' and '--oauth' when used.)"
+        " (Advanced option, ignores '--user' and '--password' when used.)"
+    ),
+)
+
+opt_token_one_off = click.option(
+    "--token",
+    "-t",
+    help=(
+        "Manually provide authentication token to use with Evernote API."
+        " (Used only for this run, ignores existing one in the database.)"
     ),
 )
 
@@ -78,23 +83,80 @@ opt_database = click.option(
     help="Database file where notes are stored.",
 )
 
+opt_backend = click.option(
+    "--backend",
+    default=config_defaults.BACKEND,
+    show_default=True,
+    type=click.Choice(["evernote", "china", "china:sandbox"]),
+    help="API backend to connect to. If you are using Yinxiang, select 'china'.",
+)
+
+opt_use_system_ssl_ca = click.option(
+    "--use-system-ssl-ca",
+    is_flag=True,
+    help="Use system provided Certificate Authority (CA) for SSL. (Advanced option)",
+)
+
+opt_api_data = click.option(
+    "--api-data",
+    help="Custom API data, use 'key:secret' format. (Advanced option)",
+)
+
+
+def handle_errors(f: Callable) -> Callable:
+    logger = logging.getLogger(__name__)
+
+    @functools.wraps(f)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return f(*args, **kwargs)
+        except ProgramTerminatedError as e:
+            logger.critical(e)
+        except SSLError as e:
+            logger.critical(f"SSL error: {e}")
+            logger.critical(
+                "To debug this problem, run 'evernote-backup -v manage ping'"
+            )
+        except EDAMSystemException as e:
+            if e.errorCode == EDAMErrorCode.RATE_LIMIT_REACHED:
+                time_left = get_time_txt(e.rateLimitDuration)
+                logger.critical(f"Rate limit reached. Restart program in {time_left}.")
+            else:
+                logger.exception("Evernote server error")
+        except TApplicationException as e:
+            message_txt = (
+                e.message.decode("utf-8") if isinstance(e.message, bytes) else e.message
+            )
+            logger.exception(f"Thrift exception: {message_txt}")
+        except Exception:
+            logger.exception("Unknown exception")
+
+        sys.exit(1)
+
+    return wrapper
+
 
 @click.group(cls=NaturalOrderGroup)
 @optgroup.group("Verbosity", cls=MutuallyExclusiveOptionGroup)  # type: ignore
-@optgroup.option(  # type: ignore
+@optgroup.option(
     "--quiet",
     "-q",
     is_flag=True,
     help="Quiet mode, output only critical errors.",
 )
-@optgroup.option(  # type: ignore
+@optgroup.option(
     "--verbose",
     "-v",
     is_flag=True,
     help="Verbose mode, output debug information.",
 )
+@click.option(
+    "--log",
+    type=click.Path(file_okay=True, dir_okay=False, writable=True),
+    help="Log file path.",
+)
 @click.version_option(__version__)
-def cli(quiet: bool, verbose: bool) -> None:
+def cli(quiet: bool, verbose: bool, log: Path) -> None:
     """Evernote backup & export
 
     \b
@@ -104,43 +166,41 @@ def cli(quiet: bool, verbose: bool) -> None:
     evernote-backup export output_dir/
     """
 
-    init_logging()
-    init_logging_format()
-
     if quiet:
-        logger.setLevel(logging.CRITICAL)
+        log_level = "CRITICAL"
     elif verbose:
-        logger.setLevel(logging.DEBUG)
+        log_level = "DEBUG"
     else:
-        logger.setLevel(logging.INFO)
+        log_level = "INFO"
+
+    init_logging(log_level, log)
 
 
 @cli.command()
 @opt_database
-@group_options(opt_user, opt_password, opt_oauth, opt_oauth_port, opt_token)
+@group_options(opt_user, opt_password, opt_oauth_port, opt_oauth_host, opt_token)
 @click.option(
     "--force",
     is_flag=True,
     help="Overwrite existing database file.",
 )
-@click.option(
-    "--backend",
-    default=config_defaults.BACKEND,
-    show_default=True,
-    type=click.Choice(["evernote", "evernote:sandbox", "china", "china:sandbox"]),
-    help="API backend to connect to. If you are using Yinxiang, select 'china'.",
-)
+@opt_backend
 @opt_network_retry_count
+@opt_use_system_ssl_ca
+@opt_api_data
+@handle_errors
 def init_db(
-    database: str,
+    database: Path,
     user: Optional[str],
     password: Optional[str],
-    oauth: bool,
     oauth_port: int,
+    oauth_host: str,
     token: Optional[str],
     force: bool,
     backend: str,
     network_retry_count: int,
+    use_system_ssl_ca: bool,
+    api_data: Optional[str],
 ) -> None:
     """Initialize storage & log in to Evernote."""
 
@@ -148,12 +208,14 @@ def init_db(
         database=database,
         auth_user=user,
         auth_password=password,
-        auth_is_oauth=oauth,
         auth_oauth_port=oauth_port,
+        auth_oauth_host=oauth_host,
         auth_token=token,
         force=force,
         backend=backend,
         network_retry_count=network_retry_count,
+        use_system_ssl_ca=use_system_ssl_ca,
+        custom_api_data=api_data,
     )
 
 
@@ -187,12 +249,23 @@ def init_db(
     ),
 )
 @opt_network_retry_count
+@opt_use_system_ssl_ca
+@click.option(
+    "--include-tasks",
+    is_flag=True,
+    help="Download tasks and reminders on sync.",
+)
+@opt_token_one_off
+@handle_errors
 def sync(
-    database: str,
+    database: Path,
     max_chunk_results: int,
     max_download_workers: int,
     download_cache_memory_limit: int,
     network_retry_count: int,
+    use_system_ssl_ca: bool,
+    include_tasks: bool,
+    token: Optional[str],
 ) -> None:
     """Sync local database with Evernote, downloading all notes."""
 
@@ -202,6 +275,9 @@ def sync(
         max_download_workers=max_download_workers,
         download_cache_memory_limit=download_cache_memory_limit,
         network_retry_count=network_retry_count,
+        use_system_ssl_ca=use_system_ssl_ca,
+        include_tasks=include_tasks,
+        token=token,
     )
 
 
@@ -217,16 +293,63 @@ def sync(
     is_flag=True,
     help="Include notes from trash into export.",
 )
+@click.option(
+    "--no-export-date",
+    is_flag=True,
+    help=(
+        "Don't timestamp exported ENEX files."
+        " (e.g. to prevent backup chunking with zero changes)"
+    ),
+)
+@click.option(
+    "--add-guid",
+    is_flag=True,
+    help=(
+        "Add GUID meta field to every exported note."
+        " (GUID is a unique note identifier used internally by Evernote)"
+    ),
+)
+@click.option(
+    "--add-metadata",
+    is_flag=True,
+    help="Add <note-custom-metadata> block to every exported note. (Advanced option)",
+)
+@click.option(
+    "--overwrite",
+    is_flag=True,
+    help="Overwrite existing ENEX files.",
+)
+@click.option(
+    "--notebook",
+    "-n",
+    "notebooks",
+    help="Export notes from specific notebook(s). (Can be used multiple times)",
+    multiple=True,
+)
+@click.option(
+    "--tag",
+    "-t",
+    "tags",
+    help="Export notes with specific tag(s). (Can be used multiple times)",
+    multiple=True,
+)
 @click.argument(
     "output_path",
     required=True,
     type=DIR_ONLY,
 )
+@handle_errors
 def export(
-    database: str,
+    database: Path,
     single_notes: bool,
     include_trash: bool,
-    output_path: str,
+    no_export_date: bool,
+    add_guid: bool,
+    add_metadata: bool,
+    overwrite: bool,
+    notebooks: tuple[str],
+    tags: tuple[str],
+    output_path: Path,
 ) -> None:
     """Export all notes from local database into ENEX files."""
 
@@ -234,25 +357,33 @@ def export(
         database=database,
         single_notes=single_notes,
         include_trash=include_trash,
+        no_export_date=no_export_date,
+        add_guid=add_guid,
+        add_metadata=add_metadata,
+        overwrite=overwrite,
+        notebooks=notebooks,
+        tags=tags,
         output_path=output_path,
     )
 
 
-click.password_option()
-
-
 @cli.command()
 @opt_database
-@group_options(opt_user, opt_password, opt_oauth, opt_oauth_port, opt_token)
+@group_options(opt_user, opt_password, opt_oauth_port, opt_oauth_host, opt_token)
 @opt_network_retry_count
+@opt_use_system_ssl_ca
+@opt_api_data
+@handle_errors
 def reauth(
-    database: str,
+    database: Path,
     user: Optional[str],
     password: Optional[str],
-    oauth: bool,
     oauth_port: int,
+    oauth_host: str,
     token: Optional[str],
     network_retry_count: int,
+    use_system_ssl_ca: bool,
+    api_data: Optional[str],
 ) -> None:
     """Refresh login to Evernote, run when token expires."""
 
@@ -260,28 +391,90 @@ def reauth(
         database=database,
         auth_user=user,
         auth_password=password,
-        auth_is_oauth=oauth,
         auth_oauth_port=oauth_port,
+        auth_oauth_host=oauth_host,
         auth_token=token,
         network_retry_count=network_retry_count,
+        use_system_ssl_ca=use_system_ssl_ca,
+        custom_api_data=api_data,
+    )
+
+
+@cli.group("manage")
+@handle_errors
+def manage() -> None:
+    """Managing your backup database and other functions"""
+
+
+@manage.command("ping")
+@opt_backend
+@opt_network_retry_count
+@opt_use_system_ssl_ca
+@handle_errors
+def manage_ping(
+    backend: str,
+    network_retry_count: int,
+    use_system_ssl_ca: bool,
+) -> None:
+    """Test connection to Evernote API server"""
+
+    cli_app.manage_ping(
+        backend=backend,
+        network_retry_count=network_retry_count,
+        use_system_ssl_ca=use_system_ssl_ca,
+    )
+
+
+@manage.command("check")
+@opt_database
+@click.option(
+    "--mark-corrupted",
+    is_flag=True,
+    help=(
+        "Mark corrupted notes for re-download."
+        " (WARNING: This will delete bad note bodies from database)"
+    ),
+)
+@handle_errors
+def manage_check(
+    database: Path,
+    mark_corrupted: bool,
+) -> None:
+    """Check database and notes integrity without exporting them"""
+
+    cli_app.manage_check(
+        database=database,
+        mark_corrupted=mark_corrupted,
+    )
+
+
+@manage.command("list")
+@opt_database
+@click.option(
+    "--notebook",
+    "-n",
+    help=("List notes from specific notebook."),
+)
+@click.option(
+    "--all",
+    "is_list_all",
+    is_flag=True,
+    help=("List all notes, not just notebooks."),
+)
+@handle_errors
+def manage_list(
+    database: Path,
+    notebook: Optional[str],
+    is_list_all: bool,
+) -> None:
+    """List database content"""
+
+    cli_app.manage_list(
+        database=database,
+        notebook=notebook,
+        is_list_all=is_list_all,
     )
 
 
 def main() -> None:
-    try:
-        cli()
-    except ProgramTerminatedError as e:
-        logger.critical(e)
-        sys.exit(1)
-    except EDAMSystemException as e:
-        if e.errorCode != EDAMErrorCode.RATE_LIMIT_REACHED:
-            logger.critical(traceback.format_exc())
-            sys.exit(1)
-
-        time_left = get_time_txt(e.rateLimitDuration)
-
-        logger.critical(f"Rate limit reached. Restart program in {time_left}.")
-        sys.exit(1)
-    except Exception:
-        logger.critical(traceback.format_exc())
-        sys.exit(1)
+    cli()

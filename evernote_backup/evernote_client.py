@@ -1,26 +1,32 @@
-import functools
-import inspect
+import json
 import platform
-from typing import Any, Optional, Union
+import uuid
+from collections.abc import Iterator
+from typing import Optional
 
-from evernote.edam.error.ttypes import EDAMSystemException, EDAMUserException
-from evernote.edam.notestore import NoteStore
-from evernote.edam.userstore import UserStore
-from thrift.protocol import TBinaryProtocol
-from thrift.transport import THttpClient
+from evernote.edam.error.ttypes import (
+    EDAMErrorCode,
+    EDAMSystemException,
+    EDAMUserException,
+)
+from evernote.edam.userstore.constants import EDAM_VERSION_MAJOR, EDAM_VERSION_MINOR
+from requests_sse import EventSource, MessageEvent
 
-from evernote_backup.evernote_client_classes import ClientV2
-from evernote_backup.evernote_client_util import network_retry, raise_auth_error
-from evernote_backup.token_util import get_token_shard
+from evernote_backup.evernote_client_api_http import (
+    NoteStoreClientRetryable,
+    UserStoreClientRetryable,
+)
+from evernote_backup.evernote_client_util import EvernoteAuthError, raise_auth_error
+from evernote_backup.evernote_types import EvernoteEntityType
+from evernote_backup.token_util import EvernoteToken
 
 
-class EvernoteClientBase(object):
+class EvernoteClientBase:
     def __init__(self, backend: str) -> None:
         self.backend = backend
 
         backends = {
             "evernote": "www.evernote.com",
-            "evernote:sandbox": "sandbox.evernote.com",
             "china": "app.yinxiang.com",
             "china:sandbox": "sandbox.yinxiang.com",
         }
@@ -32,9 +38,10 @@ class EvernoteClientBase(object):
         else:
             self.user_agent = "ENScript Windows/309091;"
 
-        self.device_description = "evernote-backup"
-        if platform.node():
-            self.device_description += " [{0}]".format(platform.node())
+        platform_node = platform.node()
+        platform_node_postfix = f" [{platform_node}]" if platform_node else ""
+
+        self.device_description = f"evernote-backup{platform_node_postfix}"
 
     def _get_endpoint(self, path: str = "") -> str:
         return f"https://{self.service_host}/{path}"
@@ -42,16 +49,31 @@ class EvernoteClientBase(object):
 
 class EvernoteClient(EvernoteClientBase):
     def __init__(
-        self, backend: str, token: str, network_error_retry_count: int
+        self,
+        backend: str,
+        token: Optional[str] = None,
+        network_error_retry_count: int = 5,
+        cafile: Optional[str] = None,
     ) -> None:
         super().__init__(backend=backend)
 
-        self.token = token
-        self.shard = get_token_shard(token)
+        self.token: Optional[EvernoteToken] = None
+        self.shard: Optional[str] = None
+
+        if token:
+            self.token = EvernoteToken.from_string(token)
+            self.shard = self.token.shard
 
         self.network_error_retry_count = network_error_retry_count
+        self.cafile = cafile
 
         self._user: Optional[str] = None
+        self._token_jwt: Optional[str] = None
+
+    def check_version(self) -> bool:
+        return self.user_store.checkVersion(
+            self.user_agent, EDAM_VERSION_MAJOR, EDAM_VERSION_MINOR
+        )
 
     def verify_token(self) -> None:
         try:
@@ -61,18 +83,20 @@ class EvernoteClient(EvernoteClientBase):
             raise
 
     @property
-    def user_store(self) -> "Store":
+    def user_store(self) -> "UserStoreClientRetryable":
+        token = str(self.token) if self.token else ""
         user_store_uri = self._get_endpoint("edam/user")
-        return Store(
-            client_class=ClientV2,
+
+        return UserStoreClientRetryable(
+            auth_token=token,
             store_url=user_store_uri,
-            token=self.token,
             user_agent=self.user_agent,
-            network_error_retry_count=self.network_error_retry_count,
+            retry_max=self.network_error_retry_count,
+            cafile=self.cafile,
         )
 
     @property
-    def note_store(self) -> "Store":
+    def note_store(self) -> "NoteStoreClientRetryable":
         return self.get_note_store()
 
     @property
@@ -81,78 +105,52 @@ class EvernoteClient(EvernoteClientBase):
             self._user = self.user_store.getUser().username
         return self._user
 
-    def get_note_store(self, shard_id: str = None) -> "Store":
-        if shard_id is None:
-            shard_id = self.shard
+    def get_note_store(
+        self,
+        shard: Optional[str] = None,
+    ) -> "NoteStoreClientRetryable":
+        token = str(self.token) if self.token else ""
+        shard = shard if shard else self.shard
+        note_store_uri = self._get_endpoint(f"edam/note/{shard}")
 
-        note_store_uri = self._get_endpoint(f"edam/note/{shard_id}")
-
-        return Store(
-            client_class=NoteStore.Client,
+        return NoteStoreClientRetryable(
+            auth_token=token,
             store_url=note_store_uri,
-            token=self.token,
             user_agent=self.user_agent,
-            network_error_retry_count=self.network_error_retry_count,
+            retry_max=self.network_error_retry_count,
+            cafile=self.cafile,
         )
 
-
-class Store(object):
-    def __init__(
-        self,
-        client_class: Union[UserStore.Client, NoteStore.Client],
-        store_url: str,
-        user_agent: str,
-        network_error_retry_count: int,
-        token: Optional[str] = None,
-    ):
-        self.token = token
-        self.user_agent = user_agent
-        self.network_error_retry_count = network_error_retry_count
-
-        self._client = self._get_thrift_client(client_class, store_url)
-
-    def __getattr__(self, name: str) -> Any:
-        target_method = getattr(self._client, name)
-
-        if not callable(target_method):
-            return target_method
-
-        def wrapper(*args: Any, **kwargs: Any) -> Any:
-            target_method_retry = network_retry(self.network_error_retry_count)(
-                target_method
-            )
-
-            org_args = inspect.getfullargspec(target_method).args
-            if len(org_args) == len(args) + 1:
-                return target_method_retry(*args, **kwargs)
-            elif self.token and "authenticationToken" in org_args:
-                skip_args = ["self", "authenticationToken"]
-                arg_names = [i for i in org_args if i not in skip_args]
-                return functools.partial(
-                    target_method_retry,
-                    authenticationToken=self.token,
-                )(
-                    **dict(list(zip(arg_names, args))),
+    def refresh_jwt_token(self) -> None:
+        try:
+            self._token_jwt = self.user_store.getNAPAccessToken()
+        except (EDAMUserException, EDAMSystemException) as e:
+            if e.errorCode == EDAMErrorCode.PERMISSION_DENIED:
+                raise EvernoteAuthError(
+                    "This auth token does not have permission to use the new Evernote API."
+                    " Please refer to readme file (Tasks section) for more information:"
+                    " https://github.com/vzhd1701/evernote-backup#tasks"
                 )
+            raise_auth_error(e)
+            raise
 
-            return target_method_retry(*args, **kwargs)
+    def iter_sync_events(self, last_connection: int) -> Iterator[MessageEvent]:
+        if not self._token_jwt:
+            self.refresh_jwt_token()
 
-        return wrapper
+        headers = {
+            "User-Agent": self.user_agent,
+            "x-feature-version": "4",
+            "x-conduit-version": "2.40.2",
+            "Authorization": f"Bearer {self._token_jwt}",
+        }
 
-    def _get_thrift_client(
-        self,
-        client_class: Union[UserStore.Client, NoteStore.Client],
-        url: str,
-    ) -> Union[UserStore.Client, NoteStore.Client]:
-        http_client = THttpClient.THttpClient(url)
-        http_client.setCustomHeaders(
-            {
-                "User-Agent": self.user_agent,
-                "x-feature-version": 3,
-                "accept": "application/x-thrift",
-                "cache-control": "no-cache",
-            }
-        )
+        connection_id = uuid.uuid4()
 
-        thrift_protocol = TBinaryProtocol.TBinaryProtocol(http_client)
-        return client_class(thrift_protocol)
+        entity_filter = [EvernoteEntityType.TASK, EvernoteEntityType.REMINDER]
+        entity_filter_arg = json.dumps(entity_filter, separators=(",", ":"))
+
+        url = f"https://api.evernote.com/sync/v1/download?lastConnection={last_connection}&connectionId={connection_id}&entityFilter={entity_filter_arg}"
+
+        with EventSource(url, timeout=30, headers=headers) as event_source:
+            yield from event_source

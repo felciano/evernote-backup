@@ -12,8 +12,10 @@ def test_init_db_existing_file(tmp_path, cli_invoker, fake_token):
     test_db_path = tmp_path / "test.db"
     Path.touch(test_db_path)
 
-    with pytest.raises(ProgramTerminatedError):
-        cli_invoker("init-db", "--database", test_db_path, "--token", fake_token)
+    result = cli_invoker("init-db", "--database", test_db_path, "--token", fake_token)
+
+    assert result.exit_code == 1
+    assert "Database already exists" in result.output
 
 
 @pytest.mark.usefixtures("mock_evernote_client")
@@ -21,20 +23,24 @@ def test_init_db_existing_file_force(tmp_path, cli_invoker, fake_token):
     test_db_path = tmp_path / "test.db"
     Path.touch(test_db_path)
 
-    cli_invoker("init-db", "--database", test_db_path, "--token", fake_token, "--force")
+    result = cli_invoker(
+        "init-db", "--database", test_db_path, "--token", fake_token, "--force"
+    )
 
+    assert result.exit_code == 0
     assert test_db_path.stat().st_size > 0
 
 
 def test_init_db_new_file(tmp_path, cli_invoker, mock_evernote_client, fake_token):
-    test_db_path = str(tmp_path / "test.db")
+    test_db_path = tmp_path / "test.db"
 
     mock_evernote_client.fake_user = "user1"
 
-    cli_invoker("init-db", "--database", test_db_path, "--token", fake_token)
+    result = cli_invoker("init-db", "--database", test_db_path, "--token", fake_token)
 
     storage = SqliteStorage(test_db_path)
 
+    assert result.exit_code == 0
     assert storage.config.get_config_value("USN") == "0"
     assert storage.config.get_config_value("DB_VERSION") == str(CURRENT_DB_VERSION)
     assert storage.config.get_config_value("auth_token") == fake_token
@@ -44,16 +50,16 @@ def test_init_db_new_file(tmp_path, cli_invoker, mock_evernote_client, fake_toke
 
 @pytest.mark.parametrize(
     "backend",
-    ["evernote", "evernote:sandbox", "china", "china:sandbox"],
+    ["evernote", "china", "china:sandbox"],
 )
 def test_init_db_new_file_backend(
     backend, tmp_path, cli_invoker, mock_evernote_client, fake_token
 ):
-    test_db_path = str(tmp_path / "test.db")
+    test_db_path = tmp_path / "test.db"
 
     mock_evernote_client.fake_user = "user1"
 
-    cli_invoker(
+    result = cli_invoker(
         "init-db",
         "--database",
         test_db_path,
@@ -65,20 +71,17 @@ def test_init_db_new_file_backend(
 
     storage = SqliteStorage(test_db_path)
 
+    assert result.exit_code == 0
     assert storage.config.get_config_value("backend") == backend
 
 
 def test_init_db_touch_token(cli_invoker, mocker):
     mocker.patch(
-        "evernote_backup.cli_app.get_auth_token", side_effect=ProgramTerminatedError
+        "evernote_backup.cli_app.get_auth_token",
+        side_effect=ProgramTerminatedError("test error"),
     )
 
-    with pytest.raises(ProgramTerminatedError):
-        cli_invoker("init-db", "--database", "fake_db")
+    result = cli_invoker("init-db", "--database", "fake_db")
 
-
-@pytest.mark.usefixtures("mock_output_to_terminal")
-def test_oauth_login_china_error(cli_invoker, fake_storage, mock_evernote_client):
-    with pytest.raises(ProgramTerminatedError) as excinfo:
-        cli_invoker("init-db", "-d", "fake_db", "--oauth", "--backend", "china")
-    assert "Yinxiang" in str(excinfo.value)
+    assert result.exit_code == 1
+    assert "test error" in result.output

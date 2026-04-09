@@ -1,6 +1,4 @@
-import time
-from http.client import HTTPException
-from typing import Any, Callable, NamedTuple, Union
+from typing import NamedTuple, Union
 
 from evernote.edam.error.ttypes import (
     EDAMErrorCode,
@@ -18,24 +16,6 @@ class EvernoteAuthError(Exception):
     """Evernote authentication error"""
 
 
-def network_retry(network_error_retry_count: int) -> Callable:
-    def decorator(fun: Callable) -> Callable:
-        def wrapper(*args: Any, **kwargs: Any) -> Any:
-            retry_count = network_error_retry_count
-
-            for i in range(network_error_retry_count):
-                try:
-                    return fun(*args, **kwargs)
-                except (HTTPException, ConnectionError):
-                    if i == retry_count - 1:
-                        raise
-                    time.sleep(0.5)
-
-        return wrapper
-
-    return decorator
-
-
 def raise_auth_error(exception: Union[EDAMSystemException, EDAMUserException]) -> None:
     messages = {
         EDAMErrorCode.BAD_DATA_FORMAT: {"authenticationToken": "Wrong token format!"},
@@ -50,7 +30,6 @@ def raise_auth_error(exception: Union[EDAMSystemException, EDAMUserException]) -
             "password": (
                 "Password login disabled. Password reset required!\n"
                 "Most probably, you log in to Evernote with Google or Apple account."
-                " Use --oauth option to log in."
             ),
         },
     }

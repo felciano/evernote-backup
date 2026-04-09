@@ -1,4 +1,5 @@
-from typing import Any, Callable, List
+import pathlib
+from typing import Any, Callable
 
 import click
 
@@ -6,17 +7,19 @@ DIR_ONLY = click.Path(
     file_okay=False,
     writable=True,
     resolve_path=True,
+    path_type=pathlib.Path,
 )
 
 FILE_ONLY = click.Path(
     dir_okay=False,
     writable=True,
     resolve_path=True,
+    path_type=pathlib.Path,
 )
 
 
 class NaturalOrderGroup(click.Group):
-    def list_commands(self, ctx: Any) -> List[str]:
+    def list_commands(self, ctx: Any) -> list[str]:
         return list(self.commands.keys())
 
 

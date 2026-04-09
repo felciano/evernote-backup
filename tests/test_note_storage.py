@@ -1,16 +1,20 @@
+import logging
+from pathlib import Path
+
 import pytest
 from evernote.edam.type.ttypes import LinkedNotebook, Note, Notebook
 
+from evernote_backup.evernote_types import Reminder, Task
 from evernote_backup.note_storage import NoteForSync, SqliteStorage, initialize_db
 
 
 def test_database_file_missing():
     with pytest.raises(FileNotFoundError):
-        SqliteStorage("fake_file")
+        SqliteStorage(Path("fake_file"))
 
 
 def test_database_file_opened(tmp_path):
-    test_db_path = str(tmp_path / "test.db")
+    test_db_path = tmp_path / "test.db"
 
     initialize_db(test_db_path)
 
@@ -20,7 +24,7 @@ def test_database_file_opened(tmp_path):
 
 
 def test_init_existing_file(tmp_path):
-    test_db_path = str(tmp_path / "test.db")
+    test_db_path = tmp_path / "test.db"
 
     initialize_db(test_db_path)
 
@@ -31,7 +35,7 @@ def test_init_existing_file(tmp_path):
 def test_init_db(tmp_path):
     test_db_path = tmp_path / "test.db"
 
-    initialize_db(str(test_db_path))
+    initialize_db(test_db_path)
 
     assert test_db_path.is_file()
     assert test_db_path.stat().st_size > 0
@@ -282,9 +286,9 @@ def test_notes_order(fake_storage):
     for note in test_notes:
         fake_storage.notes.add_note(note)
 
-    result_notes_titles_order = list(
+    result_notes_titles_order = [
         n.title for n in fake_storage.notes.iter_notes("notebook1")
-    )
+    ]
 
     assert result_notes_titles_order == expected_notes_titles_order
 
@@ -339,6 +343,145 @@ def test_notes_trash(fake_storage):
     assert result_notes == expected_notes
 
 
+def test_notes_corrupt(fake_storage, caplog):
+    test_notes = [
+        Note(
+            guid="id1",
+            title="test",
+            content="test",
+            notebookGuid="notebook1",
+            active=True,
+        ),
+        Note(
+            guid="id2",
+            title="test",
+            content="test",
+            notebookGuid="notebook1",
+            active=True,
+        ),
+        Note(
+            guid="id3",
+            title="test",
+            content="test",
+            notebookGuid="notebook1",
+            active=True,
+        ),
+    ]
+
+    expected_notes = [
+        Note(
+            guid="id1",
+            title="test",
+            content="test",
+            notebookGuid="notebook1",
+            active=True,
+        ),
+        Note(
+            guid="id2",
+            title="test",
+            content="test",
+            notebookGuid="notebook1",
+            active=True,
+        ),
+    ]
+
+    for note in test_notes:
+        fake_storage.notes.add_note(note)
+
+    with fake_storage.db as con:
+        con.execute("UPDATE notes SET raw_note=? WHERE guid=?", (b"123", "id3"))
+
+    with caplog.at_level(logging.DEBUG, logger="evernote_backup"):
+        result_notes = list(fake_storage.notes.iter_notes("notebook1"))
+
+    result_notes_for_sync = fake_storage.notes.get_notes_for_sync()
+
+    assert result_notes == expected_notes
+    assert len(result_notes_for_sync) == 0
+    assert "Traceback" in caplog.text
+    assert "Note 'test' [id3] is corrupt" in caplog.text
+
+
+def test_task_corrupt(fake_storage, caplog):
+    test_tasks = [
+        Task(
+            taskId="id1",
+            parentId="nid1",
+        ),
+        Task(
+            taskId="id2",
+            parentId="nid1",
+        ),
+        Task(
+            taskId="id3",
+            parentId="nid1",
+        ),
+    ]
+
+    expected_tasks = [
+        Task(
+            taskId="id1",
+            parentId="nid1",
+        ),
+        Task(
+            taskId="id2",
+            parentId="nid1",
+        ),
+    ]
+
+    fake_storage.tasks.add_tasks(test_tasks)
+
+    with fake_storage.db as con:
+        con.execute("UPDATE tasks SET raw_task=? WHERE guid=?", (b"123", "id3"))
+
+    with caplog.at_level(logging.DEBUG, logger="evernote_backup"):
+        result_tasks = list(fake_storage.tasks.iter_tasks("nid1"))
+
+    assert result_tasks == expected_tasks
+    assert "Traceback" in caplog.text
+    assert "Task [id3] is corrupt" in caplog.text
+
+
+def test_reminder_corrupt(fake_storage, caplog):
+    test_reminders = [
+        Reminder(
+            reminderId="id1",
+            sourceId="tid1",
+        ),
+        Reminder(
+            reminderId="id2",
+            sourceId="tid1",
+        ),
+        Reminder(
+            reminderId="id3",
+            sourceId="tid1",
+        ),
+    ]
+
+    expected_reminders = [
+        Reminder(
+            reminderId="id1",
+            sourceId="tid1",
+        ),
+        Reminder(
+            reminderId="id2",
+            sourceId="tid1",
+        ),
+    ]
+
+    fake_storage.reminders.add_reminders(test_reminders)
+
+    with fake_storage.db as con:
+        con.execute("UPDATE reminders SET raw_reminder=? WHERE guid=?", (b"123", "id3"))
+
+    with caplog.at_level(logging.DEBUG, logger="evernote_backup"):
+        result_reminders = list(fake_storage.reminders.iter_reminders("tid1"))
+
+    assert result_reminders == expected_reminders
+    assert "Traceback" in caplog.text
+    assert "Reminder [id3] is corrupt" in caplog.text
+
+
 def test_get_notes_for_sync(fake_storage):
     test_notes = [
         Note(
@@ -364,6 +507,56 @@ def test_get_notes_for_sync(fake_storage):
     result = fake_storage.notes.get_notes_for_sync()
 
     assert expected == result
+
+
+def test_get_notes_for_export_with_incomplete_sync(fake_storage):
+    test_notes_for_sync = [
+        Note(
+            guid="id1",
+            title="name1",
+            content="test",
+            notebookGuid="notebook1",
+        ),
+        Note(
+            guid="id2",
+            title="name2",
+            content="test",
+            notebookGuid="notebook1",
+        ),
+        Note(
+            guid="id3",
+            title="name3",
+            content="test",
+            notebookGuid="notebook1",
+        ),
+    ]
+
+    expected_notes = [
+        Note(
+            guid="id4",
+            title="test",
+            content="test",
+            notebookGuid="notebook1",
+            active=True,
+        ),
+        Note(
+            guid="id5",
+            title="test",
+            content="test",
+            notebookGuid="notebook1",
+            active=True,
+        ),
+    ]
+
+    fake_storage.notes.add_notes_for_sync(test_notes_for_sync)
+
+    for note in expected_notes:
+        fake_storage.notes.add_note(note)
+
+    result_notes = list(fake_storage.notes.iter_notes("notebook1"))
+
+    assert len(result_notes) == 2
+    assert result_notes == expected_notes
 
 
 def test_notebook_deleted(fake_storage):
@@ -521,3 +714,37 @@ def test_trash_notes_count(fake_storage):
     result = fake_storage.notes.get_notes_count(is_active=False)
 
     assert result == 2
+
+
+def test_note_count_before_sync(fake_storage):
+    test_notes = [
+        Note(
+            guid="id1",
+            title="test",
+            notebookGuid="test",
+        ),
+        Note(
+            guid="id2",
+            title="test",
+            content="test",
+            notebookGuid="test",
+            active=True,
+        ),
+        Note(
+            guid="id3",
+            title="test",
+            content="test",
+            notebookGuid="test",
+            active=False,
+        ),
+    ]
+
+    fake_storage.notes.add_notes_for_sync([test_notes[0]])
+    fake_storage.notes.add_note(test_notes[1])
+    fake_storage.notes.add_note(test_notes[2])
+
+    result_active = fake_storage.notes.get_notes_count()
+    result_trash = fake_storage.notes.get_notes_count(is_active=False)
+
+    assert result_active == 1
+    assert result_trash == 1

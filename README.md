@@ -15,30 +15,52 @@ Backup your notes & notebooks from Evernote locally and export them at any time!
 
 ## Installation
 
+### Using portable binary
+
 [**Download the latest release**](https://github.com/vzhd1701/evernote-backup/releases/latest) for your OS.
 
-### With PIP
+### With [Homebrew](https://brew.sh/) (Recommended for macOS)
 
 ```bash
-$ pip install evernote-backup
+$ brew install evernote-backup
 ```
 
-Or, since **evernote-backup** is a standalone tool, it might be more convenient to install it using [**pipx**](https://github.com/pipxproject/pipx):
+### With [PIPX](https://github.com/pypa/pipx) (Recommended for Linux & Windows)
 
-```bash
+```shell
 $ pipx install evernote-backup
 ```
 
-### With Docker
+### With [uv](https://docs.astral.sh/uv/)
 
 ```bash
-$ docker run --rm -t -v "$PWD":/tmp ghcr.io/vzhd1701/evernote-backup:latest
+$ uv tool install evernote-backup
+```
+
+### With [**Docker**](https://docs.docker.com/)
+
+[![Docker Image Size (amd64)](<https://img.shields.io/docker/image-size/vzhd1701/evernote-backup?arch=amd64&label=image%20size%20(amd64)>)](https://hub.docker.com/r/vzhd1701/evernote-backup)
+[![Docker Image Size (arm64)](<https://img.shields.io/docker/image-size/vzhd1701/evernote-backup?arch=arm64&label=image%20size%20(arm64)>)](https://hub.docker.com/r/vzhd1701/evernote-backup)
+
+```bash
+$ docker run --rm -t -v "$PWD":/tmp vzhd1701/evernote-backup:latest
 ```
 
 To log in to Evernote using OAuth with Docker, you'll have to forward port 10500 for a callback:
 
 ```bash
-$ docker run --rm -t -v "$PWD":/tmp -p 10500:10500 ghcr.io/vzhd1701/evernote-backup:latest init-db --oauth
+$ docker run --rm -t -v "$PWD":/tmp -p 10500:10500 vzhd1701/evernote-backup:latest init-db
+```
+
+### From source
+
+This project uses [poetry](https://python-poetry.org/) for dependency management and packaging. You will have to install it first. See [poetry official documentation](https://python-poetry.org/docs/) for instructions.
+
+```shell
+$ git clone https://github.com/vzhd1701/evernote-backup.git
+$ cd evernote-backup/
+$ poetry install
+$ poetry run evernote-backup
 ```
 
 ## Usage
@@ -61,11 +83,9 @@ Reading database en_backup.db...
 Successfully initialized database for user!
 ```
 
-By default, it will prompt you to enter your account credentials. You can provide them beforehand with `--user` and `--password` options.
+If you log in to Evernote, it will prompt you to complete OAuth login using your browser.
 
-If you log in to Evernote with Google or Apple accounts, you must use the `--oauth` option.
-
-To connect to **Yinxiang** instead of Evernote, use `--backend china` option. Unfortunately, OAuth is not supported for **Yinxiang** yet.
+To connect to **Yinxiang** instead of Evernote, use `--backend china` option. It will prompt you to enter your account credentials. You can provide them beforehand with `--user` and `--password` options. OAuth is not supported for **Yinxiang**.
 
 ### Step 2. Downloading Evernote data
 
@@ -90,7 +110,7 @@ Synchronization completed!
 
 You can interrupt this process at any point. It will continue from where it's left off when you will rerun `evernote-backup sync`.
 
-**evernote-backup** keeps track of the sync state and downloads only new changes that have been made since the last run. So every sync will go pretty fast, but you'll have to wait for a bit on the first run if you have a lot of notes in your account.
+**evernote-backup** keeps track of the sync state and downloads only new changes that have been made since the last run. So every sync will go pretty fast, but you'll have to wait for a bit on the first run if you have a lot of notes in your account. Syncing uses the Evernote Cloud API.
 
 ### Step 3. Exporting `*.enex` files
 
@@ -108,6 +128,8 @@ By default, **evernote-backup** will export notes by packing them into notebooks
 
 To also include **trashed** notes in export, use the `--include-trash` flag.
 
+Exporting is performed wholly offline, and does not require access to the Evernote Cloud API to convert the notes.
+
 That's it! So to export all your Evernote data, you will have to run three commands:
 
 ```console
@@ -116,30 +138,34 @@ $ evernote-backup sync
 $ evernote-backup export output_dir/
 ```
 
-After first initialization, you can schedule `evernote-backup sync` command to keep your local database always up-to-date.
+After first initialization, you can schedule `evernote-backup sync` command to keep your local database always up-to-date. However, `evernote-backup export` will always re-export all notebooks to the specified output directory.
+
+### Tasks
+
+To sync tasks & reminders, you will need:
+
+1. Get the official desktop app authentication token using [evertoken](https://github.com/vzhd1701/evertoken)
+2. Use it with sync command like so: `evernote-backup sync --include-tasks --token "YOUR_TOKEN_HERE"`
+
+Sorry for the extra steps, tasks and reminders are not accessible using current public API, so I had to use Evernote's new sync API which is not available for third party apps yet. I have placed a request to grant my app key access to the new API, but I have not received a response yet.
+
+### SSL Errors
+
+If you get any SSL errors, please run `evernote-backup -v manage ping` to check your connection to Evernote server and get full information about the SSL environment.
+
+You can also try using `--use-system-ssl-ca` flag to make `evernote-backup` use system Certificate Authority (CA) storage instead of the bundled one.
 
 ### How to refresh expired token
 
 In case your auth token that you initialized your database with expires, you have an option to re-authorize it by running the `evernote-backup reauth` command. It has the same options as the `init-db` command.
 
-## Dependencies
+## Getting help
 
-- [evernote3](https://github.com/evernote/evernote-sdk-python3) - to access Evernote API
-- [oauth2](https://github.com/joestump/python-oauth2) - to perform OAuth authentication
-- [xmltodict](https://github.com/martinblech/xmltodict) - to convert Evernote internal representation of notes into XML
-- [click](https://github.com/pallets/click) - to create a CLI interface
-- [click-option-group](https://github.com/click-contrib/click-option-group) - to add mutually exclusive options in сlick
+If you found a bug or have a feature request, please [open a new issue](https://github.com/vzhd1701/evernote-backup/issues/new/choose).
 
-## Alternative tools
+If you have a question about the program or have difficulty using it, you are welcome to [the discussions page](https://github.com/vzhd1701/evernote-backup/discussions). You can also mail me directly, I'm always happy to help.
 
-**evernote-backup** is basically a clone of Evernote's original **ENScript** but simplified and stripped of its other functions. If you prefer to export your notes using Evernote's original tool, then you will need to take hold of [Evernote's legacy client](https://help.evernote.com/hc/en-us/articles/360052560314-Install-an-older-version-of-Evernote) and run the following commands:
-
-```console
-ENScript.exe syncDatabase /d backup.ebx /u your@email.com /p your_password
-ENScript.exe exportDatabase /d backup.ebx /f output_dir
-```
-
-### Further reading
+## Further reading
 
 - [How to export Notebooks in new Evernote client](https://help.evernote.com/hc/en-us/articles/360053159414-Export-notebooks)
 - [Backing up and restoring Evernote data (Reference article) (requires registration)](https://discussion.evernote.com/forums/topic/86152-backing-up-and-restoring-evernote-data-reference-article/?tab=comments#comment-367110)
@@ -152,20 +178,21 @@ I've also combined a [bigger list](https://github.com/vzhd1701/evernote-backup/b
 
 ### Export
 
-Project                                                                |  Description                                                                                                      |  Language    |  Stars  |  Last commit
------------------------------------------------------------------------|-------------------------------------------------------------------------------------------------------------------|--------------|---------|-------------
-[ExportAllEverNote](https://github.com/dong-s/ExportAllEverNote)       |  Export notes in ENEX format driectly from your account                                                           |  Python      |  13     |  2020
-[evernote2](https://github.com/JackonYang/evernote2)                   |  Improved version of standard Evernote SDK. Also provides a tool for exporting notes driectly from your account  |  Python      |  1      |  2020
-[evernote-to-sqlite](https://github.com/dogsheep/evernote-to-sqlite)   |  Converts ENEX files into SQLite database                                                                         |  Python      |  20     |  2021
-[enote](https://github.com/tkjacobsen/enote)                           |  Utility that can backup Evernote notes and notebooks                                                             |  Python      |  12     |  2017
-[evernote-exporter](https://github.com/shawndaniel/evernote-exporter)  |  Export notes from old Evernote local database .exb format                                                        |  Python      |  28     |  2016
+Project                                                                |  Description                                                                                                      |  Language
+-----------------------------------------------------------------------|-------------------------------------------------------------------------------------------------------------------|--------------
+[ExportAllEverNote](https://github.com/dong-s/ExportAllEverNote)       |  Export notes in ENEX format driectly from your account                                                           |  Python
+[evernote2](https://github.com/JackonYang/evernote2)                   |  Improved version of standard Evernote SDK. Also provides a tool for exporting notes driectly from your account   |  Python
+[evernote-to-sqlite](https://github.com/dogsheep/evernote-to-sqlite)   |  Converts ENEX files into SQLite database                                                                         |  Python
+[enote](https://github.com/tkjacobsen/enote)                           |  Utility that can backup Evernote notes and notebooks                                                             |  Python
+[evernote-exporter](https://github.com/shawndaniel/evernote-exporter)  |  Export notes from old Evernote local database .exb format                                                        |  Python
 
 ### Export / Sync
 
-Project                                                                |  Description                                                                                                      |  Language    |  Stars  |  Last commit
------------------------------------------------------------------------|-------------------------------------------------------------------------------------------------------------------|--------------|---------|-------------
-[SyncToGit](https://github.com/KostyaEsmukov/SyncToGit)                |  Syncs your notes with their resources to the git repository in HTML format                                       |  Python      |  3      |  2020
-[evermark](https://github.com/akuma/evermark)                          |  A command line tool for syncing markdown notes to Evernote                                                       |  JavaScript  |  72     |  2018
-[eversync](https://github.com/yejianye/eversync)                       |  Sync your local directories with evernote notebooks                                                              |  Python      |  44     |  2017
-[EverMark](https://github.com/liuwons/EverMark)                        |  A tool that can sync local markdown/text notes to Evernote                                                       |  Python      |  50     |  2016
-[LocalEvernote](https://github.com/lwabish/LocalEvernote)              |  Syncs local directory containing notes in Markdown format with Evernote                                          |  Python      |  0      |  2021
+Project                                                                |  Description                                                                                                      |  Language
+-----------------------------------------------------------------------|-------------------------------------------------------------------------------------------------------------------|--------------
+[SyncToGit](https://github.com/KostyaEsmukov/SyncToGit)                |  Syncs your notes with their resources to the git repository in HTML format                                       |  Python
+[evermark](https://github.com/akuma/evermark)                          |  A command line tool for syncing markdown notes to Evernote                                                       |  JavaScript
+[eversync](https://github.com/yejianye/eversync)                       |  Sync your local directories with evernote notebooks                                                              |  Python
+[EverMark](https://github.com/liuwons/EverMark)                        |  A tool that can sync local markdown/text notes to Evernote                                                       |  Python
+[LocalEvernote](https://github.com/lwabish/LocalEvernote)              |  Syncs local directory containing notes in Markdown format with Evernote                                          |  Python
+[gnsync](https://github.com/vitaly-zdanevich/geeknote)                 |  Part of Geeknote                                                                                                 |  Python

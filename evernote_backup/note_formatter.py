@@ -1,5 +1,4 @@
-# -*- coding: utf-8 -*-
-
+import json
 import re
 import uuid
 from typing import Optional
@@ -7,16 +6,24 @@ from typing import Optional
 import xmltodict
 from evernote.edam.type.ttypes import Note, Resource
 
+from evernote_backup.evernote_types import Reminder, Task
 from evernote_backup.note_formatter_util import fmt_binary, fmt_content, fmt_time
 
 
-class NoteFormatter(object):
+class NoteFormatter:
     """https://xml.evernote.com/pub/evernote-export3.dtd"""
 
-    def __init__(self) -> None:
+    def __init__(self, add_guid: bool = False, add_metadata: bool = False) -> None:
         self._raw_elements: dict = {}
+        self.add_guid = add_guid
+        self.add_metadata = add_metadata
 
-    def format_note(self, note: Note) -> str:
+    def format_note(
+        self,
+        note: Note,
+        notebook_name: str,
+        note_tasks: list[Task],
+    ) -> str:
         self._raw_elements = {}
 
         note_skeleton = {
@@ -25,11 +32,25 @@ class NoteFormatter(object):
                 "created": fmt_time(note.created),
                 "updated": fmt_time(note.updated),
                 "tag": note.tagNames,
-                "note-attributes": None,
+                "note-attributes": {},
                 "content": self._fmt_raw(fmt_content(note.content)),
                 "resource": map(self._fmt_resource, note.resources or []),
+                "task": map(self._fmt_task, note_tasks or []),
             }
         }
+
+        if self.add_guid:
+            note_skeleton["note"]["guid"] = note.guid
+
+        if self.add_metadata:
+            note_skeleton["note"]["note-custom-metadata"] = {
+                "guid": note.guid,
+                "notebook-guid": note.notebookGuid,
+                "notebook-name": notebook_name,
+                "tag-guids": json.dumps(note.tagGuids) if note.tagGuids else None,
+                "tag-names": json.dumps(note.tagNames) if note.tagNames else None,
+                "is-active": note.active,
+            }
 
         if note.attributes:
             note_skeleton["note"]["note-attributes"] = {
@@ -42,8 +63,8 @@ class NoteFormatter(object):
                 "source-url": note.attributes.sourceURL,
                 "source-application": note.attributes.sourceApplication,
                 "reminder-order": note.attributes.reminderOrder,
-                "reminder-time": note.attributes.reminderTime,
-                "reminder-done-time": note.attributes.reminderDoneTime,
+                "reminder-time": fmt_time(note.attributes.reminderTime),
+                "reminder-done-time": fmt_time(note.attributes.reminderDoneTime),
                 "place-name": note.attributes.placeName,
                 "content-class": note.attributes.contentClass,
             }
@@ -95,3 +116,48 @@ class NoteFormatter(object):
         content_uuid = str(uuid.uuid4())
         self._raw_elements[content_uuid] = body
         return content_uuid
+
+    # <!ELEMENT task
+    #  (title, created, updated, taskStatus, inNote, taskFlag, sortWeight,
+    #   noteLevelID, taskGroupNoteLevelID, dueDate?, dueDateUIOption?, timeZone?,
+    #   recurrence?, repeatAfterCompletion?, statusUpdated?, creator?, lastEditor?,
+    #   reminder*)
+    # >
+    def _fmt_task(self, task: Task) -> dict:
+        return {
+            "title": task.label,
+            "created": fmt_time(task.created),
+            "updated": fmt_time(task.updated),
+            "taskStatus": task.status,
+            # not exported by Evernote client
+            # "inNote": task.inNote,
+            "taskFlag": task.flag,
+            "sortWeight": task.sortWeight,
+            "noteLevelID": task.noteLevelID,
+            "taskGroupNoteLevelID": task.taskGroupNoteLevelID,
+            "dueDate": fmt_time(task.dueDate),
+            "dueDateUIOption": task.dueDateUIOption,
+            "timeZone": task.timeZone,
+            "recurrence": task.recurrence and json.dumps(task.recurrence)[1:-1],
+            "repeatAfterCompletion": task.repeatAfterCompletion,
+            "statusUpdated": fmt_time(task.statusUpdated),
+            "creator": task.creator,
+            "lastEditor": task.lastEditor,
+            "reminder": map(self._fmt_reminder, task.reminders or []),
+        }
+
+    # <!ELEMENT reminder
+    #   (created, updated, noteLevelID, reminderDate?, reminderDateUIOption?,
+    #    timeZone?, dueDateOffset?, reminderStatus?)
+    # >
+    def _fmt_reminder(self, reminder: Reminder) -> dict:
+        return {
+            "created": fmt_time(reminder.created),
+            "updated": fmt_time(reminder.updated),
+            "noteLevelID": reminder.noteLevelID,
+            "reminderDate": fmt_time(reminder.reminderDate),
+            "reminderDateUIOption": reminder.reminderDateUIOption,
+            "timeZone": reminder.timeZone,
+            "dueDateOffset": reminder.dueDateOffset,
+            "reminderStatus": reminder.status,
+        }

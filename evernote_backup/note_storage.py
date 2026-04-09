@@ -1,15 +1,15 @@
-# -*- coding: utf-8 -*-
-
 import logging
 import lzma
-import os
 import pickle
 import sqlite3
-from typing import Iterable, Iterator, NamedTuple, Optional, Tuple, Union
+from collections.abc import Iterable, Iterator
+from pathlib import Path
+from typing import NamedTuple, Optional, Union
 
 from evernote.edam.type.ttypes import LinkedNotebook, Note, Notebook
 
 from evernote_backup.config import CURRENT_DB_VERSION
+from evernote_backup.evernote_types import Reminder, Task
 from evernote_backup.log_util import log_format_note, log_format_notebook
 
 logger = logging.getLogger(__name__)
@@ -38,6 +38,16 @@ DB_SCHEMA = """CREATE TABLE IF NOT EXISTS notebooks(
                         is_active BOOLEAN,
                         raw_note BLOB
                     );
+                    CREATE TABLE IF NOT EXISTS tasks(
+                        guid TEXT PRIMARY KEY,
+                        note_guid TEXT,
+                        raw_task BLOB
+                    );
+                    CREATE TABLE IF NOT EXISTS reminders(
+                        guid TEXT PRIMARY KEY,
+                        task_guid TEXT,
+                        raw_reminder BLOB
+                    );
                     CREATE TABLE IF NOT EXISTS config(
                         name TEXT PRIMARY KEY,
                         value TEXT
@@ -48,6 +58,12 @@ DB_SCHEMA = """CREATE TABLE IF NOT EXISTS notebooks(
                      ON notes(title COLLATE NOCASE);
                     CREATE INDEX IF NOT EXISTS idx_notebooks_linked
                      ON notebooks_linked(guid, notebook_guid);
+                    CREATE INDEX IF NOT EXISTS idx_notes_raw_null
+                     ON notes(guid) WHERE raw_note IS NULL;
+                    CREATE INDEX IF NOT EXISTS idx_tasks
+                     ON tasks(note_guid);
+                    CREATE INDEX IF NOT EXISTS idx_reminders
+                     ON reminders(task_guid);
 """
 
 
@@ -55,11 +71,11 @@ class DatabaseResyncRequiredError(Exception):
     """Raise when database update requires resync"""
 
 
-def initialize_db(filename: str) -> None:
-    if os.path.exists(filename):
+def initialize_db(database_path: Path) -> None:
+    if database_path.exists():
         raise FileExistsError
 
-    db = sqlite3.connect(filename)
+    db = sqlite3.connect(database_path)
 
     with db as con:
         con.executescript(DB_SCHEMA)
@@ -67,12 +83,12 @@ def initialize_db(filename: str) -> None:
     db.close()
 
 
-class SqliteStorage(object):
-    def __init__(self, database: Union[str, sqlite3.Connection]) -> None:
+class SqliteStorage:
+    def __init__(self, database: Union[Path, sqlite3.Connection]) -> None:
         if isinstance(database, sqlite3.Connection):
             self.db = database
         else:
-            if not os.path.exists(database):
+            if not database.exists():
                 raise FileNotFoundError("Database file does not exist.")
 
             self.db = sqlite3.connect(database)
@@ -90,6 +106,25 @@ class SqliteStorage(object):
     def notebooks(self) -> "NoteBookStorage":
         return NoteBookStorage(self.db)
 
+    @property
+    def tasks(self) -> "TasksStorage":
+        return TasksStorage(self.db)
+
+    @property
+    def reminders(self) -> "RemindersStorage":
+        return RemindersStorage(self.db)
+
+    def integrity_check(self) -> str:
+        with self.db as con:
+            cur = con.execute("PRAGMA integrity_check;")
+
+            try:
+                results = cur.fetchall()
+            except sqlite3.Error as e:
+                return str(e)
+
+            return "\n".join(row[0] for row in results)
+
     def check_version(self) -> None:
         try:
             db_version = int(self.config.get_config_value("DB_VERSION"))
@@ -97,6 +132,9 @@ class SqliteStorage(object):
             db_version = 0
 
         if db_version != CURRENT_DB_VERSION:
+            logger.info(
+                f"Upgrading database version from {db_version} to {CURRENT_DB_VERSION}..."
+            )
             self.upgrade_db(db_version)
 
     def upgrade_db(self, db_version: int) -> None:
@@ -129,6 +167,36 @@ class SqliteStorage(object):
                 con3.execute(
                     "CREATE INDEX IF NOT EXISTS idx_notebooks_linked"
                     " ON notebooks_linked(guid, notebook_guid);"
+                )
+
+        if db_version < 5:
+            with self.db as con4:
+                con4.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_notes_raw_null"
+                    " ON notes(guid) WHERE raw_note IS NULL;"
+                )
+
+        if db_version < 6:
+            self.config.set_config_value("last_connection_tasks", "0")
+
+            with self.db as con5:
+                con5.executescript(
+                    """
+                    CREATE TABLE IF NOT EXISTS tasks(
+                        guid TEXT PRIMARY KEY,
+                        note_guid TEXT,
+                        raw_task BLOB
+                    );
+                    CREATE TABLE IF NOT EXISTS reminders(
+                        guid TEXT PRIMARY KEY,
+                        task_guid TEXT,
+                        raw_reminder BLOB
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_tasks
+                     ON tasks(note_guid);
+                    CREATE INDEX IF NOT EXISTS idx_reminders
+                     ON reminders(task_guid);
+                    """
                 )
 
         self.config.set_config_value("DB_VERSION", str(CURRENT_DB_VERSION))
@@ -170,7 +238,7 @@ class NoteBookStorage(SqliteStorage):  # noqa: WPS214
         with self.db as con:
             cur = con.execute(
                 "select COUNT(guid) from notes"
-                " where notebook_guid=? and is_active=1",
+                " where notebook_guid=? and is_active=1 and raw_note is not NULL",
                 (notebook_guid,),
             )
 
@@ -283,27 +351,69 @@ class NoteStorage(SqliteStorage):  # noqa: WPS214
         logger.debug(f"Added note [{note.guid}]")
 
     def iter_notes(self, notebook_guid: str) -> Iterator[Note]:
-        with self.db as con:
-            cur = con.execute(
-                "select raw_note"
-                " from notes where notebook_guid=? and is_active=1"
-                " order by title COLLATE NOCASE",
-                (notebook_guid,),
-            )
+        for note_guid in self._get_notes_by_notebook(notebook_guid):
+            with self.db as con:
+                cur = con.execute(
+                    "select title, guid, raw_note"
+                    " from notes"
+                    " where guid=? and raw_note is not NULL",
+                    (note_guid,),
+                )
 
-            yield from (pickle.loads(lzma.decompress(row["raw_note"])) for row in cur)
+                row = cur.fetchone()
+
+                raw_note = self._get_raw_note(
+                    row["title"],
+                    row["guid"],
+                    row["raw_note"],
+                )
+
+                if raw_note:
+                    yield raw_note
 
     def iter_notes_trash(self) -> Iterator[Note]:
         with self.db as con:
             cur = con.execute(
-                "select raw_note"
-                " from notes where is_active=0"
+                "select title, guid, raw_note"
+                " from notes"
+                " where is_active=0 and raw_note is not NULL"
                 " order by title COLLATE NOCASE",
             )
 
-            yield from (pickle.loads(lzma.decompress(row["raw_note"])) for row in cur)
+            for row in cur:
+                raw_note = self._get_raw_note(
+                    row["title"],
+                    row["guid"],
+                    row["raw_note"],
+                )
 
-    def get_notes_for_sync(self) -> Tuple[NoteForSync, ...]:
+                if raw_note:
+                    yield raw_note
+
+    def check_notes(self, mark_corrupt: bool) -> Iterator[Optional[Note]]:
+        with self.db as con:
+            cur = con.execute(
+                "select title, guid, raw_note from notes where raw_note is not NULL",
+            )
+
+            for row in cur:
+                raw_note = self._get_raw_note(
+                    row["title"],
+                    row["guid"],
+                    row["raw_note"],
+                )
+
+                if raw_note:
+                    yield raw_note
+                else:
+                    if mark_corrupt:
+                        logger.info(
+                            f"Marking '{row['title']}' [{row['guid']}] note for re-download"
+                        )
+                        self._mark_note_for_redownload(row["guid"])
+                    yield None
+
+    def get_notes_for_sync(self) -> tuple[NoteForSync, ...]:
         with self.db as con:
             cur = con.execute(
                 "select notes.guid, title, notebooks_linked.guid as l_notebook"
@@ -335,10 +445,148 @@ class NoteStorage(SqliteStorage):  # noqa: WPS214
     def get_notes_count(self, is_active: bool = True) -> int:
         with self.db as con:
             cur = con.execute(
-                "select COUNT(guid) from notes where is_active=?", (is_active,)
+                "select COUNT(guid)"
+                " from notes"
+                " where is_active=? and raw_note is not NULL",
+                (is_active,),
             )
 
             return int(cur.fetchone()[0])
+
+    def _get_notes_by_notebook(self, notebook_guid: str) -> list[str]:
+        """Due to wrong idx_notes index, SQLite creates a temporary table on
+            from notes where notebook_guid=? and is_active=1
+            order by title COLLATE NOCASE
+        which may cause a memory leak. This method sorts notes alphabetically
+        to prevent SQLite from creating a sort table."""
+
+        with self.db as con:
+            cur = con.execute(
+                "select guid, title"
+                " from notes"
+                " where notebook_guid=? and is_active=1 and raw_note is not NULL",
+                (notebook_guid,),
+            )
+
+            sorted_notes = sorted(cur, key=lambda x: x["title"])
+
+            return [r["guid"] for r in sorted_notes]
+
+    def _get_raw_note(
+        self,
+        note_title: str,
+        note_guid: str,
+        raw_note: bytes,
+    ) -> Optional[Note]:
+        try:
+            return pickle.loads(lzma.decompress(raw_note))
+        except Exception:
+            if logger.getEffectiveLevel() == logging.DEBUG:
+                logger.exception(f"Note '{note_title}' [{note_guid}] is corrupt")
+
+            logger.warning(f"Note '{note_title}' [{note_guid}] is corrupt")
+
+        return None
+
+    def _mark_note_for_redownload(self, note_guid: str) -> None:
+        with self.db as con:
+            con.execute(
+                "update notes set raw_note=NULL, is_active=NULL where guid=?",
+                (note_guid,),
+            )
+
+
+class TasksStorage(SqliteStorage):  # noqa: WPS214
+    def add_tasks(self, tasks: Iterable[Task]) -> None:
+        for task in tasks:
+            self.add_task(task)
+
+    def add_task(self, task: Task) -> None:
+        logger.debug(f"Adding/updating task [{task.taskId}] note_id [{task.parentId}]")
+
+        task_deflated = lzma.compress(task.to_json().encode("utf-8"))
+
+        with self.db as con:
+            con.execute(
+                "replace into tasks(guid, note_guid, raw_task) values (?, ?, ?)",
+                (task.taskId, task.parentId, task_deflated),
+            )
+
+    def iter_tasks(self, note_guid: str) -> Iterator[Task]:
+        with self.db as con:
+            cur = con.execute(
+                "select guid, raw_task from tasks where note_guid=?",
+                (note_guid,),
+            )
+
+            for row in cur:
+                raw_task = self._get_raw_task(row["guid"], row["raw_task"])
+
+                if raw_task:
+                    yield raw_task
+
+    def expunge_tasks(self, guids: Iterable[str]) -> None:
+        with self.db as con:
+            con.executemany("delete from tasks where guid=?", ((g,) for g in guids))
+
+    def _get_raw_task(self, task_guid: str, raw_task: bytes) -> Optional[Task]:
+        try:
+            return Task.from_json(lzma.decompress(raw_task).decode("utf-8"))
+        except Exception:
+            if logger.getEffectiveLevel() == logging.DEBUG:
+                logger.exception(f"Task [{task_guid}] is corrupt")
+
+            logger.warning(f"Task [{task_guid}] is corrupt")
+
+        return None
+
+
+class RemindersStorage(SqliteStorage):  # noqa: WPS214
+    def add_reminders(self, reminders: Iterable[Reminder]) -> None:
+        for reminder in reminders:
+            self.add_reminder(reminder)
+
+    def add_reminder(self, reminder: Reminder) -> None:
+        logger.debug(
+            f"Adding/updating reminder [{reminder.reminderId}] task_id [{reminder.sourceId}]"
+        )
+
+        reminder_deflated = lzma.compress(reminder.to_json().encode("utf-8"))
+
+        with self.db as con:
+            con.execute(
+                "replace into reminders(guid, task_guid, raw_reminder)"
+                " values (?, ?, ?)",
+                (reminder.reminderId, reminder.sourceId, reminder_deflated),
+            )
+
+    def iter_reminders(self, task_guid: str) -> Iterator[Reminder]:
+        with self.db as con:
+            cur = con.execute(
+                "select guid, raw_reminder from reminders where task_guid=?",
+                (task_guid,),
+            )
+
+            for row in cur:
+                raw_reminder = self._get_raw_reminder(row["guid"], row["raw_reminder"])
+
+                if raw_reminder:
+                    yield raw_reminder
+
+    def expunge_reminders(self, guids: Iterable[str]) -> None:
+        with self.db as con:
+            con.executemany("delete from reminders where guid=?", ((g,) for g in guids))
+
+    def _get_raw_reminder(self, guid: str, raw_reminder: bytes) -> Optional[Reminder]:
+        try:
+            return Reminder.from_json(lzma.decompress(raw_reminder).decode("utf-8"))
+        except Exception:
+            if logger.getEffectiveLevel() == logging.DEBUG:
+                logger.exception(f"Reminder [{guid}] is corrupt")
+
+            logger.warning(f"Reminder [{guid}] is corrupt")
+
+        return None
 
 
 class ConfigStorage(SqliteStorage):

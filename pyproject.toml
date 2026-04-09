@@ -1,133 +1,178 @@
 [build-system]
-requires = ["poetry-core>=1.0.0"]
+requires = ["poetry-core>=2.0.0,<3.0.0"]
 build-backend = "poetry.core.masonry.api"
 
-[tool.poetry]
+[project]
 name = "evernote-backup"
-version = "1.6.4"
+version = "1.13.1"
 description = "Backup & export all Evernote notes and notebooks."
-authors = ["vzhd1701 <vzhd1701@gmail.com>"]
+authors = [
+    { name = "vzhd1701", email = "vzhd1701@gmail.com" }
+]
 readme = "README.md"
-include = ["CHANGELOG.md"]
 license = "MIT"
-repository = "https://github.com/vzhd1701/evernote-backup"
 keywords = ["evernote", "yinxiang", "backup", "export", "enex"]
 classifiers = [
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Development Status :: 4 - Beta",
     "Intended Audience :: End Users/Desktop",
     "Natural Language :: English",
     "Environment :: Console",
     "Operating System :: MacOS",
-    "Operating System :: Microsoft",
-    "Operating System :: Unix",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
     "Topic :: Internet",
     "Topic :: System :: Archiving :: Backup",
     "Topic :: Terminals",
     "Topic :: Utilities",
 ]
+requires-python = ">=3.9,<4.0"
+dependencies = [
+    "xmltodict==0.13.0",
+    "click==8.1.8",
+    "click-option-group==0.5.7",
+    "requests-oauthlib==1.3.1",
+    "thrift (==0.21.0)",
+    "evernote-plus (==1.28.1.dev2)",
+    "requests-sse (==0.5.1)",
+]
 
-[tool.poetry.urls]
-"Changelog" = "https://github.com/vzhd1701/evernote-backup/blob/master/CHANGELOG.md"
+[project.urls]
+repository = "https://github.com/vzhd1701/evernote-backup"
+changelog = "https://github.com/vzhd1701/evernote-backup/blob/master/CHANGELOG.md"
 
-[tool.poetry.scripts]
+[project.scripts]
 evernote-backup = "evernote_backup.cli:main"
 
-[tool.poetry.dependencies]
-python = "^3.6.1"
-evernote3 = "^1.25.14"
-xmltodict = "^0.12.0"
-click = "^8.0.1"
-oauth2 = "^1.9.0"
-click-option-group = "^0.5.3"
+[tool.poetry]
+include = ["CHANGELOG.md"]
 
-[tool.poetry.dev-dependencies]
-pytest = "^6.2.3"
-pytest-cov = "^2.11.1"
-pytest-mock = "^3.5.1"
-black = "^20.8b1"
-isort = "^5.8.0"
-pre-commit = "^2.12.0"
-commitizen = "^2.17.2"
-flakehell = "^0.9.0"
-wemake-python-styleguide = "^0.15.2"
-xmltodict = "^0.12.0"
-mypy = "^0.812"
+[tool.poetry.group.test]
+optional = true
 
-[tool.commitizen]
-name = "cz_conventional_commits"
-version = "1.6.4"
-tag_format = "$version"
-version_files = [
-  "pyproject.toml:version",
-  "evernote_backup/version.py"
-]
+[tool.poetry.group.test.dependencies]
+pytest = "^8.3.5"
+pytest-cov = "^6.1.1"
+pytest-mock = "^3.14.0"
 
-[tool.flakehell]
-base = "https://raw.githubusercontent.com/wemake-services/wemake-python-styleguide/master/styles/flakehell.toml"
-max_line_length = 88
+[tool.poetry.group.dev]
+optional = true
+
+[tool.poetry.group.dev.dependencies]
+pre-commit = "^4.2.0"
+mdformat = "0.7.17"
+ruff = "0.11.5"
+
+[tool.ruff]
+target-version = "py39"
+
+[tool.ruff.format]
+line-ending = "lf"
+
+[tool.ruff.lint]
 exclude = [
-    "tests/*.py",
-    "evernote_backup/evernote_client_classes.py",
+    "evernote_client_api_tokenized.py",
+]
+select = [
+    # Complexity
+    #"PL",   # pylint
+    #"C90",  # maccabe
+
+    "B",    # flake8-bugbear
+    "C4",   # flake8-comprehensions
+    ##"COM",  # flake8-commas
+    ##"D",    # pydocstyle
+    "DTZ",  # flake8-datetimez
+    "E",    # pycodestyle
+    #"ERA",  # flake8-eradicate
+    "EXE",  # flake8-executable
+    "F",    # pyflakes
+    ##"FBT",  # flake8-boolean-trap
+    "FLY",  # pyflint
+    ##"FURB", # refurb
+    ##"G",    # flake8-logging-format
+    "I",    # isort
+    "ICN",  # flake8-import-conventions
+    "ISC",  # flake8-implicit-str-concat
+    "LOG",  # flake8-logging
+    ##"N",    # pep8-naming
+    "PERF", # perflint
+    "PIE",  # flake8-pie
+    "PT",   # flake8-pytest-style
+    "PTH",  # flake8-use-pathlib
+    "Q",    # flake8-quotes
+    ##"RET",  # flake8-return
+    "RSE",  # flake8-raise
+    "RUF",  # ruff
+    "S",    # flake8-bandit
+    ##"SIM",  # flake8-simpify
+    ##"SLF",  # flake8-self
+    "SLOT", # flake8-slots
+    "T100", # flake8-debugger
+    "TID",  # flake8-tidy-imports
+    "TRY",  # tryceratops
+    "UP",   # pyupgrade
+    "W",    # pycodestyle
+    "YTT",  # flake8-2020
+]
+ignore = [
+    "B904",     # raise from
+    "DTZ901",   # timezone on datetime.max
+    "E501",     # Line too long
+    "PERF203",  # try inside loop
+    "PT006",    # parametrize type
+    "PT011",    # broad pytest catch
+    "S301",     # unpickling from databse
+    "TRY003",   # long exception messages
+    "TRY301",   # abstract raise
+]
+external = [ "WPS" ]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*.py" = [
+    "S",
+    "PL",
 ]
 
-[tool.flakehell.plugins]
-# Maybe disable
-# WPS211 too many arguments
-# WPS214 too many methods
-# WPS602 forbids @staticmethod
-# E800 Found commented out code
-# WPS306 forces to use class ClassName(object) <- purely for consistency
+[tool.ruff.lint.flake8-tidy-imports]
+ban-relative-imports = "all"
 
-# Disabled [personal preference]
-# WPS111 short names
-# WPS305 forbids f-strings
-# WPS326 implicit line concat
-# Docstings, don't have any
-# WPS226 String constant overuse
-# S301, S403 Pickle deserialize, it's my own data
-
-# Exceptions [false positives & formatting]
-# WPS323 Found `%` string formatting
-# C812 trailing comma <- handled by black
-# E203 whitespace before : <- handled by black
-# W503 Line break occurred before a binary operator
-
-# E800 TEMPORARILY DISABLE COMMENTED CODE
-#flake8-eradicate = ["+*", "-E800"]
-
-pycodestyle = ["+*", "-E203", "-W503"]
-flake8-bandit = ["+*", "-S301", "-S403"]
-flake8-commas = ["+*", "-C812"]
-flake8-quotes = ["+*", "-Q000"]
-flake8-rst-docstrings = ["-*"]
-flake8-docstrings = ["-*"]
-flake8-darglint = ["-*"]
-wemake-python-styleguide = ["+*", "-WPS111", "-WPS323", "-WPS326", "-WPS305", "-WPS226"]
-
-[tool.flakehell.exceptions."evernote_backup/evernote_client_util.py"]
-# Complex decorator
-mccabe = ["+*", "-C901"]
-wemake-python-styleguide = ["-WPS231", "-WPS232", "-WPS220"]
-
-[tool.flakehell.exceptions."evernote_backup/cli.py"]
-# Too many arguments, argv options and decorators
-wemake-python-styleguide = ["-WPS211", "-WPS216"]
-
-[tool.flakehell.exceptions."evernote_backup/cli_app.py"]
-# Too many arguments, argv options
-wemake-python-styleguide = ["-WPS211"]
-
-[tool.flakehell.exceptions."evernote_backup/cli_app_auth.py"]
-# Too many arguments, argv options
-wemake-python-styleguide = ["-WPS211"]
-
-[tool.flakehell.exceptions."evernote_backup/evernote_client.py"]
-# Too many arguments, argv options
-wemake-python-styleguide = ["-WPS211"]
-
-[tool.flakehell.exceptions."evernote_backup/version.py"]
-# I like it this way
-wemake-python-styleguide = ["-WPS410"]
+[tool.flake8]
+select = "WPS"
+ignore = [
+    "WPS110", # wrong names
+    "WPS111", # short variable name
+    "WPS115", # upper-case constant
+    "WPS432", # magic numbers
+    # Complexity
+    "WPS2",
+    "WPS202", # too many module members
+    "WPS210", # too many local vars
+    "WPS211", # too many arguments
+    "WPS213", # too many expressions
+    "WPS214", # too many methods
+    "WPS220", # deep nesting
+    "WPS221", # jones complexity
+    "WPS229", # too long try
+]
+per-file-ignores = [
+    "./tests/*:WPS118,WPS301,WPS336,WPS420,WPS430,WPS431,WPS458,WPS473,WPS520,WPS604",
+    "version.py:WPS410",
+    "evernote_client_api_http.py:WPS116,WPS338",
+    "evernote_client_api_tokenized.py:WPS347",
+    "log_util.py:WPS301,WPS458",
+    "note_formatter_util.py:WPS509",
+    "note_storage.py:WPS615",
+]
+max-line-length = 88
+count = true
+exclude = [".*"]
 
 [tool.black]
 line-length = 88
@@ -158,3 +203,28 @@ skip_gitignore = true
     omit = [
         '*/tests/*'
     ]
+
+[tool.mypy]
+files = "evernote_backup"
+
+disallow_untyped_defs = true
+#disallow_untyped_calls = true
+disallow_incomplete_defs = true
+disallow_untyped_decorators = true
+
+warn_unused_configs = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+warn_return_any = true
+warn_unreachable = true
+
+check_untyped_defs = true
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = "evernote_backup.evernote_client_api_tokenized"
+ignore_errors = true
+
+[[tool.mypy.overrides]]
+module = "evernote_backup.cli"
+disable_error_code = ["misc"]
