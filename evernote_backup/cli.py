@@ -1,9 +1,10 @@
 import functools
 import logging
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from ssl import SSLError
-from typing import Any, Callable, Optional
+from typing import Any
 
 import click
 from click_option_group import MutuallyExclusiveOptionGroup, optgroup
@@ -14,11 +15,14 @@ from evernote_backup import cli_app, config_defaults
 from evernote_backup.cli_app_click_util import (
     DIR_ONLY,
     FILE_ONLY,
+    DescribedChoice,
+    DescribedChoiceCommand,
     NaturalOrderGroup,
     group_options,
 )
-from evernote_backup.cli_app_util import ProgramTerminatedError
-from evernote_backup.log_util import get_time_txt, init_logging
+from evernote_backup.errors import ProgramTerminatedError
+from evernote_backup.evernote_client_util import require, thrift_attrs
+from evernote_backup.log_util import get_time_from_now_txt, get_time_txt, init_logging
 from evernote_backup.version import __version__
 
 opt_user = click.option(
@@ -37,14 +41,58 @@ opt_oauth_port = click.option(
     "--oauth-port",
     default=config_defaults.OAUTH_LOCAL_PORT,
     show_default=True,
-    help="OAuth local server port. (Advanced option, ignored for Yinxiang.)",
+    help=(
+        "OAuth local server port. (Advanced option, works only with"
+        " --oauth-method mcp, ignored for Yinxiang.)"
+    ),
 )
 
 opt_oauth_host = click.option(
     "--oauth-host",
     default=config_defaults.OAUTH_HOST,
     show_default=True,
-    help="OAuth local server host. (Advanced option, ignored for Yinxiang.)",
+    help=(
+        "OAuth local server host. (Advanced option, works only with"
+        " --oauth-method mcp, ignored for Yinxiang.)"
+    ),
+)
+
+
+opt_oauth_method = click.option(
+    "--oauth-method",
+    type=click.Choice(["desktop", "import", "mcp"], case_sensitive=False),
+    default="desktop",
+    show_default=True,
+    cls=DescribedChoice,
+    choice_help={
+        "desktop": "Start new OAuth session presenting as Evernote Desktop Client (default).",
+        "import": (
+            "Import existing OAuth session from a logged-in Evernote Desktop Client."
+            " (Works only on Windows and macOS, recommended for free plan)"
+        ),
+        "mcp": (
+            "Start new OAuth session using MCP interface API."
+            " (Advanced option. Requires Evernote plan that allows MCP.)"
+        ),
+    },
+    help="OAuth method to use. Ignored for Yinxiang.",
+)
+
+opt_oauth_en_user = click.option(
+    "--oauth-en-user",
+    help=(
+        "Evernote user ID to import the refresh token from when multiple"
+        " Desktop Client sessions exist. (Works only with --oauth-method import.)"
+    ),
+)
+
+opt_oauth_en_config_dir = click.option(
+    "--oauth-en-config-dir",
+    type=click.Path(exists=True, file_okay=False, dir_okay=True, path_type=Path),
+    help=(
+        "Path to the Evernote Desktop Client config directory."
+        " (Advanced option, works only with --oauth-method import.)"
+    ),
 )
 
 opt_token = click.option(
@@ -52,7 +100,7 @@ opt_token = click.option(
     "-t",
     help=(
         "Manually provide authentication token to use with Evernote API."
-        " (Advanced option, ignores '--user' and '--password' when used.)"
+        " (Advanced option, ignores '--user', '--password' and '--oauth-method' when used.)"
     ),
 )
 
@@ -118,9 +166,14 @@ def handle_errors(f: Callable) -> Callable:
                 "To debug this problem, run 'evernote-backup -v manage ping'"
             )
         except EDAMSystemException as e:
-            if e.errorCode == EDAMErrorCode.RATE_LIMIT_REACHED:
-                time_left = get_time_txt(e.rateLimitDuration)
-                logger.critical(f"Rate limit reached. Restart program in {time_left}.")
+            exc = thrift_attrs(e)
+            if exc.errorCode == EDAMErrorCode.RATE_LIMIT_REACHED:
+                duration = require(exc.rateLimitDuration)
+                time_at = get_time_from_now_txt(duration)
+                time_left = get_time_txt(duration)
+                logger.critical(
+                    f"Rate limit reached. Restart program at {time_at} (in {time_left})."
+                )
             else:
                 logger.exception("Evernote server error")
         except TApplicationException as e:
@@ -128,6 +181,10 @@ def handle_errors(f: Callable) -> Callable:
                 e.message.decode("utf-8") if isinstance(e.message, bytes) else e.message
             )
             logger.exception(f"Thrift exception: {message_txt}")
+        except (click.Abort, click.ClickException, click.exceptions.Exit):
+            # Click control flow (e.g. Ctrl+C / EOF at a prompt); let click
+            # report it and pick the exit code.
+            raise
         except Exception:
             logger.exception("Unknown exception")
 
@@ -137,7 +194,7 @@ def handle_errors(f: Callable) -> Callable:
 
 
 @click.group(cls=NaturalOrderGroup)
-@optgroup.group("Verbosity", cls=MutuallyExclusiveOptionGroup)  # type: ignore
+@optgroup.group("Verbosity", cls=MutuallyExclusiveOptionGroup)
 @optgroup.option(
     "--quiet",
     "-q",
@@ -176,9 +233,18 @@ def cli(quiet: bool, verbose: bool, log: Path) -> None:
     init_logging(log_level, log)
 
 
-@cli.command()
+@cli.command(cls=DescribedChoiceCommand)
 @opt_database
-@group_options(opt_user, opt_password, opt_oauth_port, opt_oauth_host, opt_token)
+@group_options(
+    opt_user,
+    opt_password,
+    opt_oauth_method,
+    opt_oauth_port,
+    opt_oauth_host,
+    opt_oauth_en_user,
+    opt_oauth_en_config_dir,
+    opt_token,
+)
 @click.option(
     "--force",
     is_flag=True,
@@ -191,16 +257,19 @@ def cli(quiet: bool, verbose: bool, log: Path) -> None:
 @handle_errors
 def init_db(
     database: Path,
-    user: Optional[str],
-    password: Optional[str],
+    user: str | None,
+    password: str | None,
+    oauth_method: str,
     oauth_port: int,
     oauth_host: str,
-    token: Optional[str],
+    oauth_en_user: str | None,
+    oauth_en_config_dir: Path | None,
+    token: str | None,
     force: bool,
     backend: str,
     network_retry_count: int,
     use_system_ssl_ca: bool,
-    api_data: Optional[str],
+    api_data: str | None,
 ) -> None:
     """Initialize storage & log in to Evernote."""
 
@@ -216,6 +285,9 @@ def init_db(
         network_retry_count=network_retry_count,
         use_system_ssl_ca=use_system_ssl_ca,
         custom_api_data=api_data,
+        oauth_method=oauth_method,
+        oauth_en_user=oauth_en_user,
+        oauth_en_config_dir=oauth_en_config_dir,
     )
 
 
@@ -250,11 +322,6 @@ def init_db(
 )
 @opt_network_retry_count
 @opt_use_system_ssl_ca
-@click.option(
-    "--include-tasks",
-    is_flag=True,
-    help="Download tasks and reminders on sync.",
-)
 @opt_token_one_off
 @handle_errors
 def sync(
@@ -264,8 +331,7 @@ def sync(
     download_cache_memory_limit: int,
     network_retry_count: int,
     use_system_ssl_ca: bool,
-    include_tasks: bool,
-    token: Optional[str],
+    token: str | None,
 ) -> None:
     """Sync local database with Evernote, downloading all notes."""
 
@@ -276,7 +342,6 @@ def sync(
         download_cache_memory_limit=download_cache_memory_limit,
         network_retry_count=network_retry_count,
         use_system_ssl_ca=use_system_ssl_ca,
-        include_tasks=include_tasks,
         token=token,
     )
 
@@ -367,23 +432,35 @@ def export(
     )
 
 
-@cli.command()
+@cli.command(cls=DescribedChoiceCommand)
 @opt_database
-@group_options(opt_user, opt_password, opt_oauth_port, opt_oauth_host, opt_token)
+@group_options(
+    opt_user,
+    opt_password,
+    opt_oauth_method,
+    opt_oauth_port,
+    opt_oauth_host,
+    opt_oauth_en_user,
+    opt_oauth_en_config_dir,
+    opt_token,
+)
 @opt_network_retry_count
 @opt_use_system_ssl_ca
 @opt_api_data
 @handle_errors
 def reauth(
     database: Path,
-    user: Optional[str],
-    password: Optional[str],
+    user: str | None,
+    password: str | None,
+    oauth_method: str,
     oauth_port: int,
     oauth_host: str,
-    token: Optional[str],
+    oauth_en_user: str | None,
+    oauth_en_config_dir: Path | None,
+    token: str | None,
     network_retry_count: int,
     use_system_ssl_ca: bool,
-    api_data: Optional[str],
+    api_data: str | None,
 ) -> None:
     """Refresh login to Evernote, run when token expires."""
 
@@ -397,6 +474,9 @@ def reauth(
         network_retry_count=network_retry_count,
         use_system_ssl_ca=use_system_ssl_ca,
         custom_api_data=api_data,
+        oauth_method=oauth_method,
+        oauth_en_user=oauth_en_user,
+        oauth_en_config_dir=oauth_en_config_dir,
     )
 
 
@@ -464,7 +544,7 @@ def manage_check(
 @handle_errors
 def manage_list(
     database: Path,
-    notebook: Optional[str],
+    notebook: str | None,
     is_list_all: bool,
 ) -> None:
     """List database content"""
@@ -473,6 +553,66 @@ def manage_list(
         database=database,
         notebook=notebook,
         is_list_all=is_list_all,
+    )
+
+
+@manage.command("blacklist")
+@opt_database
+@click.option(
+    "--add-note-id",
+    multiple=True,
+    help="Add note GUID(s) to blacklist. (Can be used multiple times)",
+)
+@click.option(
+    "--del-note-id",
+    multiple=True,
+    help="Remove note GUID(s) from blacklist. (Can be used multiple times)",
+)
+@click.option(
+    "--add-notebook-id",
+    multiple=True,
+    help="Add notebook GUID(s) to blacklist. (Can be used multiple times)",
+)
+@click.option(
+    "--del-notebook-id",
+    multiple=True,
+    help="Remove notebook GUID(s) from blacklist. (Can be used multiple times)",
+)
+@click.option(
+    "--reset-notes",
+    is_flag=True,
+    help="Clear all blacklisted notes.",
+)
+@click.option(
+    "--reset-notebooks",
+    is_flag=True,
+    help="Clear all blacklisted notebooks.",
+)
+@handle_errors
+def manage_blacklist(
+    database: Path,
+    add_note_id: tuple[str, ...],
+    del_note_id: tuple[str, ...],
+    add_notebook_id: tuple[str, ...],
+    del_notebook_id: tuple[str, ...],
+    reset_notes: bool,
+    reset_notebooks: bool,
+) -> None:
+    """Manage blacklist of notes and notebooks to skip during sync
+
+    \b
+    Broken notes may still appear in sync listings but fail to download
+    ("Failed to download note"). Add their GUIDs here to permanently skip them.
+    """
+
+    cli_app.manage_blacklist(
+        database=database,
+        add_note_id=add_note_id,
+        del_note_id=del_note_id,
+        add_notebook_id=add_notebook_id,
+        del_notebook_id=del_notebook_id,
+        reset_notes=reset_notes,
+        reset_notebooks=reset_notebooks,
     )
 
 

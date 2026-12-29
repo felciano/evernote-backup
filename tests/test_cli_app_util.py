@@ -1,5 +1,5 @@
 import base64
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import click
 import pytest
@@ -7,7 +7,7 @@ from evernote.edam.error.ttypes import EDAMUserException
 
 from evernote_backup import cli_app_auth, cli_app_util
 from evernote_backup.cli_app_click_util import NaturalOrderGroup
-from evernote_backup.cli_app_util import ProgramTerminatedError
+from evernote_backup.errors import ProgramTerminatedError
 from evernote_backup.log_util import get_time_txt
 from evernote_backup.token_util import EvernoteToken
 
@@ -24,7 +24,6 @@ def test_get_sync_client_token_expired_error(mock_evernote_client):
             backend="evernote",
             network_error_retry_count=network_error_retry_count,
             max_chunk_results=max_chunk_results,
-            is_jwt_needed=False,
             use_system_ssl_ca=False,
         )
     assert str(excinfo.value) == "Authentication token expired or revoked!"
@@ -42,7 +41,6 @@ def test_get_sync_client_token_invalid_error(mock_evernote_client):
             backend="evernote",
             network_error_retry_count=network_error_retry_count,
             max_chunk_results=max_chunk_results,
-            is_jwt_needed=False,
             use_system_ssl_ca=False,
         )
     assert str(excinfo.value) == "Invalid authentication token!"
@@ -60,9 +58,46 @@ def test_get_sync_client_unexpected_error(mock_evernote_client):
             backend="evernote",
             network_error_retry_count=network_error_retry_count,
             max_chunk_results=max_chunk_results,
-            is_jwt_needed=False,
             use_system_ssl_ca=False,
         )
+
+
+def test_get_sync_client_logs_monolith_expiration_for_legacy_token(
+    mock_evernote_client, fake_token, caplog
+):
+    with caplog.at_level("INFO"):
+        cli_app_auth.get_sync_client(
+            auth_token=fake_token,
+            backend="evernote",
+            network_error_retry_count=50,
+            max_chunk_results=200,
+            use_system_ssl_ca=False,
+        )
+
+    assert "Current login expires at" in caplog.text
+
+
+def test_get_sync_client_logs_monolith_expiration_as_debug_for_oauth(
+    mock_evernote_client, fake_token, caplog
+):
+    # CLI tests may leave the package logger configured at INFO level
+    with caplog.at_level("DEBUG", logger="evernote_backup"):
+        cli_app_auth.get_sync_client(
+            auth_token=fake_token,
+            jwt_token="fake-jwt",
+            backend="evernote",
+            network_error_retry_count=50,
+            max_chunk_results=200,
+            use_system_ssl_ca=False,
+        )
+
+    assert "Current login expires at" not in caplog.text
+
+    monolith_records = [
+        r for r in caplog.records if "Monolith token expires at" in r.getMessage()
+    ]
+    assert len(monolith_records) == 1
+    assert monolith_records[0].levelname == "DEBUG"
 
 
 def test_unscrambler():
@@ -72,6 +107,30 @@ def test_unscrambler():
     result_data = cli_app_util.unscramble(test_data)
 
     assert result_data == expected
+
+
+def test_parse_guid_valid():
+    assert (
+        cli_app_util.parse_guid("01234567-89AB-CDEF-0123-456789ABCDEF")
+        == "01234567-89ab-cdef-0123-456789abcdef"
+    )
+    assert (
+        cli_app_util.parse_guid("  01234567-89ab-cdef-0123-456789abcdef  ")
+        == "01234567-89ab-cdef-0123-456789abcdef"
+    )
+
+
+def test_parse_guid_invalid():
+    for bad in (
+        "not-a-guid",
+        "id1",
+        "0123456789abcdef0123456789abcdef",
+        "01234567-89ab-cdef-0123-456789abcde",
+        "01234567-89ab-cdef-0123-456789abcdefg",
+        "",
+    ):
+        with pytest.raises(ValueError, match="Invalid GUID"):
+            cli_app_util.parse_guid(bad)
 
 
 def test_natural_order_group():
@@ -116,8 +175,8 @@ def test_evernote_token_parser():
     expected_token = EvernoteToken(
         shard="s200",
         user_id=255,
-        creation=datetime(1970, 1, 1, 4, 39, 37, 147000, tzinfo=timezone.utc),
-        expiration=datetime(1970, 1, 1, 4, 39, 37, 130000, tzinfo=timezone.utc),
+        creation=datetime(1970, 1, 1, 4, 39, 37, 147000, tzinfo=UTC),
+        expiration=datetime(1970, 1, 1, 4, 39, 37, 130000, tzinfo=UTC),
         agent="test222",
         shard_id=200,
         raw=test_token_str,
@@ -143,8 +202,8 @@ def test_evernote_token_parser_extra_fields():
     expected_token = EvernoteToken(
         shard="s31",
         user_id=11189196,
-        creation=datetime(2025, 4, 21, 11, 57, 51, 316000, tzinfo=timezone.utc),
-        expiration=datetime(2025, 4, 21, 12, 57, 51, 316000, tzinfo=timezone.utc),
+        creation=datetime(2025, 4, 21, 11, 57, 51, 316000, tzinfo=UTC),
+        expiration=datetime(2025, 4, 21, 12, 57, 51, 316000, tzinfo=UTC),
         agent="yx-w32-xauth-new",
         shard_id=31,
         raw=test_token_str,
@@ -170,7 +229,7 @@ def test_evernote_token_parser_extra_fields():
     ],
 )
 def test_evernote_token_parser_expiration_human(time_set, time_expected, mocker):
-    FAKE_TIME = datetime.fromtimestamp(int("ffffffff", 16) / 1000, tz=timezone.utc)
+    FAKE_TIME = datetime.fromtimestamp(int("ffffffff", 16) / 1000, tz=UTC)
 
     class fakedatetime(datetime):
         @classmethod

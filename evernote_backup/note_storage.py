@@ -2,23 +2,38 @@ import logging
 import lzma
 import pickle
 import sqlite3
+import tempfile
 from collections.abc import Iterable, Iterator
 from pathlib import Path
-from typing import NamedTuple, Optional, Union
+from typing import NamedTuple, cast
 
 from evernote.edam.type.ttypes import LinkedNotebook, Note, Notebook
 
-from evernote_backup.config import CURRENT_DB_VERSION
+from evernote_backup.config import (
+    CURRENT_DB_VERSION,
+    SHARED_WITH_ME_NOTEBOOK_GUID,
+    SHARED_WITH_ME_NOTEBOOK_NAME,
+)
+from evernote_backup.errors import DatabaseResyncRequiredError
 from evernote_backup.evernote_types import Reminder, Task
 from evernote_backup.log_util import log_format_note, log_format_notebook
 
 logger = logging.getLogger(__name__)
 
+NOTE_READ_CHUNK_SIZE = 256 * 1024
+
+# Decompressed notes larger than this are spooled to a temporary file instead
+# of being held in memory. Ordinary notes stay well below it and never reach
+# the disk; the ones that do are exactly the ones worth not keeping in memory.
+NOTE_SPOOL_THRESHOLD = 16 * 1024 * 1024
+
 
 class NoteForSync(NamedTuple):
     guid: str
     title: str
-    linked_notebook_guid: Optional[str]
+    notebook_guid: str | None
+    linked_notebook_guid: str | None
+    shard_id: str | None
 
 
 DB_SCHEMA = """CREATE TABLE IF NOT EXISTS notebooks(
@@ -48,6 +63,11 @@ DB_SCHEMA = """CREATE TABLE IF NOT EXISTS notebooks(
                         task_guid TEXT,
                         raw_reminder BLOB
                     );
+                    CREATE TABLE IF NOT EXISTS shared_notes(
+                        guid TEXT PRIMARY KEY,
+                        shard_id TEXT NOT NULL,
+                        owner_id INT
+                    );
                     CREATE TABLE IF NOT EXISTS config(
                         name TEXT PRIMARY KEY,
                         value TEXT
@@ -67,10 +87,6 @@ DB_SCHEMA = """CREATE TABLE IF NOT EXISTS notebooks(
 """
 
 
-class DatabaseResyncRequiredError(Exception):
-    """Raise when database update requires resync"""
-
-
 def initialize_db(database_path: Path) -> None:
     if database_path.exists():
         raise FileExistsError
@@ -84,7 +100,7 @@ def initialize_db(database_path: Path) -> None:
 
 
 class SqliteStorage:
-    def __init__(self, database: Union[Path, sqlite3.Connection]) -> None:
+    def __init__(self, database: Path | sqlite3.Connection) -> None:
         if isinstance(database, sqlite3.Connection):
             self.db = database
         else:
@@ -113,6 +129,10 @@ class SqliteStorage:
     @property
     def reminders(self) -> "RemindersStorage":
         return RemindersStorage(self.db)
+
+    @property
+    def shared_notes(self) -> "SharedNotesStorage":
+        return SharedNotesStorage(self.db)
 
     def integrity_check(self) -> str:
         with self.db as con:
@@ -199,6 +219,21 @@ class SqliteStorage:
                     """
                 )
 
+        if db_version < 7:
+            self.config.set_config_value("last_connection_shared_notes", "0")
+
+            with self.db as con6:
+                con6.executescript(
+                    """
+                    CREATE TABLE IF NOT EXISTS shared_notes(
+                        guid TEXT PRIMARY KEY,
+                        shard_id TEXT NOT NULL,
+                        owner_id INT
+                    );
+                    """
+                )
+            self.notebooks.ensure_shared_with_me_notebook()
+
         self.config.set_config_value("DB_VERSION", str(CURRENT_DB_VERSION))
 
         if need_resync:
@@ -206,7 +241,7 @@ class SqliteStorage:
             raise DatabaseResyncRequiredError
 
 
-class NoteBookStorage(SqliteStorage):  # noqa: WPS214
+class NoteBookStorage(SqliteStorage):
     def add_notebooks(self, notebooks: Iterable[Notebook]) -> None:
         if logger.getEffectiveLevel() == logging.DEBUG:  # pragma: no cover
             for nb in notebooks:
@@ -216,7 +251,15 @@ class NoteBookStorage(SqliteStorage):  # noqa: WPS214
         with self.db as con:
             con.executemany(
                 "replace into notebooks(guid, name, stack) values (?, ?, ?)",
-                ((nb.guid, nb.name, nb.stack) for nb in notebooks),  # noqa: WPS441
+                ((nb.guid, nb.name, nb.stack) for nb in notebooks),
+            )
+
+    def ensure_shared_with_me_notebook(self) -> None:
+        """Ensure the synthetic notebook used for single-note shares exists."""
+        with self.db as con:
+            con.execute(
+                "replace into notebooks(guid, name, stack) values (?, ?, ?)",
+                (SHARED_WITH_ME_NOTEBOOK_GUID, SHARED_WITH_ME_NOTEBOOK_NAME, None),
             )
 
     def iter_notebooks(self) -> Iterator[Notebook]:
@@ -315,7 +358,7 @@ class NoteBookStorage(SqliteStorage):  # noqa: WPS214
             )
 
 
-class NoteStorage(SqliteStorage):  # noqa: WPS214
+class NoteStorage(SqliteStorage):
     def add_notes_for_sync(self, notes: Iterable[Note]) -> None:
         if logger.getEffectiveLevel() == logging.DEBUG:  # pragma: no cover
             for note in notes:
@@ -354,7 +397,7 @@ class NoteStorage(SqliteStorage):  # noqa: WPS214
         for note_guid in self._get_notes_by_notebook(notebook_guid):
             with self.db as con:
                 cur = con.execute(
-                    "select title, guid, raw_note"
+                    "select rowid, title, guid"
                     " from notes"
                     " where guid=? and raw_note is not NULL",
                     (note_guid,),
@@ -362,64 +405,70 @@ class NoteStorage(SqliteStorage):  # noqa: WPS214
 
                 row = cur.fetchone()
 
-                raw_note = self._get_raw_note(
-                    row["title"],
-                    row["guid"],
-                    row["raw_note"],
-                )
+            note = self._load_note(row["rowid"], row["title"], row["guid"])
 
-                if raw_note:
-                    yield raw_note
+            if note:
+                yield note
+
+            # Dropped before the next note is read, so that two large notes
+            # are never held at the same time.
+            del note
 
     def iter_notes_trash(self) -> Iterator[Note]:
         with self.db as con:
             cur = con.execute(
-                "select title, guid, raw_note"
+                "select rowid, title, guid"
                 " from notes"
                 " where is_active=0 and raw_note is not NULL"
                 " order by title COLLATE NOCASE",
             )
 
-            for row in cur:
-                raw_note = self._get_raw_note(
-                    row["title"],
-                    row["guid"],
-                    row["raw_note"],
-                )
+            # Rows are collected up front so that no cursor stays open while
+            # notes are read out of their blobs and handed to the caller.
+            trashed_notes = cur.fetchall()
 
-                if raw_note:
-                    yield raw_note
+        for row in trashed_notes:
+            note = self._load_note(row["rowid"], row["title"], row["guid"])
 
-    def check_notes(self, mark_corrupt: bool) -> Iterator[Optional[Note]]:
+            if note:
+                yield note
+
+            del note
+
+    def check_notes(self, mark_corrupt: bool) -> Iterator[Note | None]:
         with self.db as con:
             cur = con.execute(
-                "select title, guid, raw_note from notes where raw_note is not NULL",
+                "select rowid, title, guid from notes where raw_note is not NULL",
             )
 
-            for row in cur:
-                raw_note = self._get_raw_note(
-                    row["title"],
-                    row["guid"],
-                    row["raw_note"],
-                )
+            all_notes = cur.fetchall()
 
-                if raw_note:
-                    yield raw_note
-                else:
-                    if mark_corrupt:
-                        logger.info(
-                            f"Marking '{row['title']}' [{row['guid']}] note for re-download"
-                        )
-                        self._mark_note_for_redownload(row["guid"])
-                    yield None
+        for row in all_notes:
+            note = self._load_note(row["rowid"], row["title"], row["guid"])
+
+            if note:
+                yield note
+            else:
+                if mark_corrupt:
+                    logger.info(
+                        f"Marking '{row['title']}' [{row['guid']}] note for re-download"
+                    )
+                    self._mark_note_for_redownload(row["guid"])
+                yield None
+
+            del note
 
     def get_notes_for_sync(self) -> tuple[NoteForSync, ...]:
         with self.db as con:
             cur = con.execute(
-                "select notes.guid, title, notebooks_linked.guid as l_notebook"
+                "select notes.guid, title, notes.notebook_guid,"
+                " notebooks_linked.guid as l_notebook,"
+                " shared_notes.shard_id as shard_id"
                 " from notes"
                 " left join notebooks_linked"
                 " using (notebook_guid)"
+                " left join shared_notes"
+                " on shared_notes.guid = notes.guid"
                 " where raw_note is NULL"
             )
 
@@ -427,7 +476,9 @@ class NoteStorage(SqliteStorage):  # noqa: WPS214
                 NoteForSync(
                     guid=row["guid"],
                     title=row["title"],
+                    notebook_guid=row["notebook_guid"],
                     linked_notebook_guid=row["l_notebook"],
+                    shard_id=row["shard_id"],
                 )
                 for row in cur.fetchall()
             )
@@ -438,9 +489,94 @@ class NoteStorage(SqliteStorage):  # noqa: WPS214
         with self.db as con:
             con.executemany("delete from notes where guid=?", ((g,) for g in guids))
 
-    def expunge_notes_by_notebook(self, notebook_guid: str) -> None:
+    def expunge_notes_by_notebook(
+        self,
+        notebook_guid: str,
+        exclude_guids: Iterable[str] | None = None,
+    ) -> list[str]:
+        """Delete notes in a notebook. Returns guids that were deleted.
+
+        Notes whose guids are in exclude_guids are left intact (e.g. still
+        reachable via a single-note share).
+        """
+        exclude = set(exclude_guids or ())
+
         with self.db as con:
-            con.execute("delete from notes where notebook_guid=?", (notebook_guid,))
+            cur = con.execute(
+                "select guid from notes where notebook_guid=?",
+                (notebook_guid,),
+            )
+            all_guids = [row[0] for row in cur.fetchall()]
+            to_delete = [g for g in all_guids if g not in exclude]
+
+            if to_delete:
+                con.executemany(
+                    "delete from notes where guid=?",
+                    ((g,) for g in to_delete),
+                )
+
+            return to_delete
+
+    def note_exists(self, guid: str) -> bool:
+        with self.db as con:
+            cur = con.execute("select 1 from notes where guid=?", (guid,))
+            return cur.fetchone() is not None
+
+    def get_note_notebook_guid(self, note_guid: str) -> str | None:
+        with self.db as con:
+            cur = con.execute(
+                "select notebook_guid from notes where guid=?",
+                (note_guid,),
+            )
+            row = cur.fetchone()
+            return row[0] if row else None
+
+    def is_note_in_linked_notebook(self, note_guid: str) -> bool:
+        """True if the note is stored under a notebook tracked as linked."""
+        with self.db as con:
+            cur = con.execute(
+                "select 1 from notes"
+                " join notebooks_linked"
+                " on notebooks_linked.notebook_guid = notes.notebook_guid"
+                " where notes.guid=?",
+                (note_guid,),
+            )
+            return cur.fetchone() is not None
+
+    def rehome_notes_from_notebook(
+        self,
+        from_notebook_guid: str,
+        to_notebook_guid: str,
+        only_guids: Iterable[str] | None = None,
+    ) -> list[str]:
+        """Move notes from one notebook to another. Returns moved guids.
+
+        If only_guids is set, only those notes are considered.
+        """
+        only = set(only_guids) if only_guids is not None else None
+
+        with self.db as con:
+            cur = con.execute(
+                "select guid from notes where notebook_guid=?",
+                (from_notebook_guid,),
+            )
+            candidates = [row[0] for row in cur.fetchall()]
+            to_move = [g for g in candidates if only is None or g in only]
+
+            if to_move:
+                con.executemany(
+                    "update notes set notebook_guid=? where guid=?",
+                    ((to_notebook_guid, g) for g in to_move),
+                )
+
+            return to_move
+
+    def mark_notes_for_redownload(self, guids: Iterable[str]) -> None:
+        with self.db as con:
+            con.executemany(
+                "update notes set raw_note=NULL, is_active=NULL where guid=?",
+                ((g,) for g in guids),
+            )
 
     def get_notes_count(self, is_active: bool = True) -> int:
         with self.db as con:
@@ -472,14 +608,39 @@ class NoteStorage(SqliteStorage):  # noqa: WPS214
 
             return [r["guid"] for r in sorted_notes]
 
-    def _get_raw_note(
+    def _load_note(
         self,
+        note_rowid: int,
         note_title: str,
         note_guid: str,
-        raw_note: bytes,
-    ) -> Optional[Note]:
+    ) -> Note | None:
+        """Unpickle a note straight out of its BLOB.
+
+        Selecting the column would materialise the compressed note, and
+        decompressing it would materialise the whole pickle stream on top of
+        that, before the note object itself exists. Reading the blob in chunks
+        and spooling the result leaves only the note in memory.
+        """
         try:
-            return pickle.loads(lzma.decompress(raw_note))
+            with tempfile.SpooledTemporaryFile(
+                max_size=NOTE_SPOOL_THRESHOLD
+            ) as note_buffer:
+                decompressor = lzma.LZMADecompressor()
+
+                with self.db.blobopen(
+                    "notes", "raw_note", note_rowid, readonly=True
+                ) as raw_note:
+                    while chunk := raw_note.read(NOTE_READ_CHUNK_SIZE):
+                        note_buffer.write(decompressor.decompress(chunk))
+
+                note_buffer.seek(0)
+
+                return cast(Note, pickle.load(note_buffer))
+        except OSError:
+            # A temporary file that cannot be written is an environment
+            # failure, not a corrupt note. Reporting it as corruption would
+            # mark the whole database for re-download.
+            raise
         except Exception:
             if logger.getEffectiveLevel() == logging.DEBUG:
                 logger.exception(f"Note '{note_title}' [{note_guid}] is corrupt")
@@ -496,7 +657,52 @@ class NoteStorage(SqliteStorage):  # noqa: WPS214
             )
 
 
-class TasksStorage(SqliteStorage):  # noqa: WPS214
+class SharedNotesStorage(SqliteStorage):
+    def add_shared_note(
+        self,
+        note_guid: str,
+        shard_id: str,
+        owner_id: int | None = None,
+    ) -> None:
+        logger.debug(f"Adding/updating shared note [{note_guid}] shard [{shard_id}]")
+
+        with self.db as con:
+            con.execute(
+                "replace into shared_notes(guid, shard_id, owner_id) values (?, ?, ?)",
+                (note_guid, shard_id, owner_id),
+            )
+
+    def remove_shared_notes(self, guids: Iterable[str]) -> None:
+        with self.db as con:
+            con.executemany(
+                "delete from shared_notes where guid=?",
+                ((g,) for g in guids),
+            )
+
+    def is_shared_note(self, note_guid: str) -> bool:
+        with self.db as con:
+            cur = con.execute(
+                "select 1 from shared_notes where guid=?",
+                (note_guid,),
+            )
+            return cur.fetchone() is not None
+
+    def get_shared_note_guids(self) -> set[str]:
+        with self.db as con:
+            cur = con.execute("select guid from shared_notes")
+            return {row[0] for row in cur.fetchall()}
+
+    def get_shard_id(self, note_guid: str) -> str | None:
+        with self.db as con:
+            cur = con.execute(
+                "select shard_id from shared_notes where guid=?",
+                (note_guid,),
+            )
+            row = cur.fetchone()
+            return row[0] if row else None
+
+
+class TasksStorage(SqliteStorage):
     def add_tasks(self, tasks: Iterable[Task]) -> None:
         for task in tasks:
             self.add_task(task)
@@ -529,7 +735,7 @@ class TasksStorage(SqliteStorage):  # noqa: WPS214
         with self.db as con:
             con.executemany("delete from tasks where guid=?", ((g,) for g in guids))
 
-    def _get_raw_task(self, task_guid: str, raw_task: bytes) -> Optional[Task]:
+    def _get_raw_task(self, task_guid: str, raw_task: bytes) -> Task | None:
         try:
             return Task.from_json(lzma.decompress(raw_task).decode("utf-8"))
         except Exception:
@@ -541,7 +747,7 @@ class TasksStorage(SqliteStorage):  # noqa: WPS214
         return None
 
 
-class RemindersStorage(SqliteStorage):  # noqa: WPS214
+class RemindersStorage(SqliteStorage):
     def add_reminders(self, reminders: Iterable[Reminder]) -> None:
         for reminder in reminders:
             self.add_reminder(reminder)
@@ -577,7 +783,7 @@ class RemindersStorage(SqliteStorage):  # noqa: WPS214
         with self.db as con:
             con.executemany("delete from reminders where guid=?", ((g,) for g in guids))
 
-    def _get_raw_reminder(self, guid: str, raw_reminder: bytes) -> Optional[Reminder]:
+    def _get_raw_reminder(self, guid: str, raw_reminder: bytes) -> Reminder | None:
         try:
             return Reminder.from_json(lzma.decompress(raw_reminder).decode("utf-8"))
         except Exception:
@@ -590,6 +796,9 @@ class RemindersStorage(SqliteStorage):  # noqa: WPS214
 
 
 class ConfigStorage(SqliteStorage):
+    BLACKLIST_NOTES = "blacklist_notes"
+    BLACKLIST_NOTEBOOKS = "blacklist_notebooks"
+
     def set_config_value(self, name: str, config_value: str) -> None:
         with self.db as con:
             con.execute(
@@ -606,3 +815,30 @@ class ConfigStorage(SqliteStorage):
                 raise KeyError(f"Config ID {name} not found in database!")
 
             return str(res[0])
+
+    def get_config_list(self, name: str) -> list[str]:
+        try:
+            value = self.get_config_value(name)
+        except KeyError:
+            return []
+
+        if not value:
+            return []
+
+        return [item for item in value.split(",") if item]
+
+    def set_config_list(self, name: str, values: Iterable[str]) -> None:
+        unique = list(dict.fromkeys(v.strip() for v in values if v and v.strip()))
+        self.set_config_value(name, ",".join(unique))
+
+    def get_blacklist_notes(self) -> list[str]:
+        return self.get_config_list(self.BLACKLIST_NOTES)
+
+    def get_blacklist_notebooks(self) -> list[str]:
+        return self.get_config_list(self.BLACKLIST_NOTEBOOKS)
+
+    def set_blacklist_notes(self, values: Iterable[str]) -> None:
+        self.set_config_list(self.BLACKLIST_NOTES, values)
+
+    def set_blacklist_notebooks(self, values: Iterable[str]) -> None:
+        self.set_config_list(self.BLACKLIST_NOTEBOOKS, values)

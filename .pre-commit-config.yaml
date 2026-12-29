@@ -4,39 +4,55 @@
 # pre-commit install --hook-type commit-msg
 
 repos:
--   repo: https://github.com/pre-commit/pre-commit-hooks
-    rev: v5.0.0
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
     hooks:
-    -   id: check-vcs-permalinks
-    -   id: end-of-file-fixer
-    -   id: trailing-whitespace
-        args: [--markdown-linebreak-ext=md]
-    -   id: mixed-line-ending
-        args: ['--fix=lf']
-    -   id: check-toml
-    -   id: check-yaml
-    -   id: no-commit-to-branch
+      - id: check-vcs-permalinks
+      - id: end-of-file-fixer
+      - id: trailing-whitespace
+        args: [ --markdown-linebreak-ext=md ]
+      - id: mixed-line-ending
+        args: [ '--fix=lf' ]
+      - id: check-toml
+      - id: check-yaml
+      - id: no-commit-to-branch
 
--   repo: local
+  - repo: local
     hooks:
-    -   id: ruff
+      - id: ruff
         name: ruff
-        stages: [pre-commit]
+        stages: [ pre-commit ]
         language: system
-        entry: poetry run ruff format
-        types: [python]
+        entry: uv run --frozen ruff format
+        types: [ python ]
 
-    -   id: mdformat
-        name: mdformat
-        stages: [pre-commit]
+      - id: rumdl
+        name: rumdl
+        stages: [ pre-commit ]
         language: system
-        entry: poetry run mdformat --number
-        types: [markdown]
+        entry: uv run --frozen rumdl fmt
+        types: [ markdown ]
 
-    -   id: pytest
+      - id: pytest
         name: pytest
-        stages: [pre-commit]
+        stages: [ pre-commit ]
         language: system
-        entry: poetry run pytest
-        types: [python]
+        entry: uv run --frozen pytest
+        types: [ python ]
+        pass_filenames: false
+
+      - id: ty
+        name: ty
+        stages: [ pre-commit ]
+        language: system
+        entry: uv run --frozen ty check
+        types: [ python ]
+        pass_filenames: false
+
+      - id: ruff-check
+        name: ruff-check
+        stages: [ pre-commit ]
+        language: system
+        entry: uv run --frozen ruff check
+        types: [ python ]
         pass_filenames: false

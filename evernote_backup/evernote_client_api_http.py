@@ -1,9 +1,10 @@
 import functools
+import http.client as http_client
 import time
+from collections.abc import Callable
 from http.client import HTTPException
-from typing import Any, Callable, Optional, cast
+from typing import Any, cast
 
-from six.moves import http_client
 from thrift.protocol.TBinaryProtocol import TBinaryProtocol
 from thrift.transport.THttpClient import THttpClient
 
@@ -11,6 +12,7 @@ from evernote_backup.evernote_client_api_tokenized import (
     TokenizedNoteStoreClient,
     TokenizedUserStoreClient,
 )
+from evernote_backup.evernote_client_util import require
 
 DEFAULT_RETRY_MAX = 3
 DEFAULT_RETRY_DELAY = 0.5
@@ -35,24 +37,29 @@ class THttpClientHotfix(THttpClient):
     """
 
     def open(self) -> None:  # pragma: no cover
+        # Name-mangled attrs from thrift THttpClient; not visible to type checkers.
+        timeout = getattr(self, "_THttpClient__timeout")  # noqa: B009
         if self.scheme == "http":
-            self._THttpClient__http = http_client.HTTPConnection(
+            http = http_client.HTTPConnection(
                 self.host,
                 self.port,
-                timeout=self._THttpClient__timeout,
+                timeout=timeout,
             )
         elif self.scheme == "https":
-            self._THttpClient__http = http_client.HTTPSConnection(
+            http = http_client.HTTPSConnection(
                 self.host,
                 self.port,
-                timeout=self._THttpClient__timeout,
+                timeout=timeout,
                 context=self.context,
             )
+        else:
+            return
+        self._THttpClient__http = http
         if self.using_proxy():
-            self._THttpClient__http.set_tunnel(
-                self.realhost,
+            http.set_tunnel(
+                require(self.realhost),
                 self.realport,
-                {"Proxy-Authorization": self.proxy_auth},
+                {"Proxy-Authorization": require(self.proxy_auth)},
             )
 
 
@@ -60,9 +67,9 @@ class BinaryHttpThriftClient:
     def __init__(
         self,
         url: str,
-        user_agent: Optional[str] = None,
-        headers: Optional[dict[str, str]] = None,
-        cafile: Optional[str] = None,
+        user_agent: str | None = None,
+        headers: dict[str, str] | None = None,
+        cafile: str | None = None,
     ):
         self.url = url
         self.cafile = cafile
@@ -99,9 +106,9 @@ class UserStoreClient(TokenizedUserStoreClient):
         self,
         auth_token: str,
         store_url: str,
-        user_agent: Optional[str] = None,
-        headers: Optional[dict[str, str]] = None,
-        cafile: Optional[str] = None,
+        user_agent: str | None = None,
+        headers: dict[str, str] | None = None,
+        cafile: str | None = None,
     ):
         self._base_client = BinaryHttpThriftClient(
             url=store_url,
@@ -117,9 +124,9 @@ class NoteStoreClient(TokenizedNoteStoreClient):
         self,
         auth_token: str,
         store_url: str,
-        user_agent: Optional[str] = None,
-        headers: Optional[dict[str, str]] = None,
-        cafile: Optional[str] = None,
+        user_agent: str | None = None,
+        headers: dict[str, str] | None = None,
+        cafile: str | None = None,
     ):
         self._base_client = BinaryHttpThriftClient(
             url=store_url,
@@ -188,9 +195,9 @@ class UserStoreClientRetryable(RetryableMixin, UserStoreClient):
         # UserStoreClient params
         auth_token: str,
         store_url: str,
-        user_agent: Optional[str] = None,
-        headers: Optional[dict[str, str]] = None,
-        cafile: Optional[str] = None,
+        user_agent: str | None = None,
+        headers: dict[str, str] | None = None,
+        cafile: str | None = None,
         # RetryableMixin params
         retry_max: int = DEFAULT_RETRY_MAX,
         retry_delay: float = DEFAULT_RETRY_DELAY,
@@ -217,9 +224,9 @@ class NoteStoreClientRetryable(RetryableMixin, NoteStoreClient):
         # NoteStoreClient params
         auth_token: str,
         store_url: str,
-        user_agent: Optional[str] = None,
-        headers: Optional[dict[str, str]] = None,
-        cafile: Optional[str] = None,
+        user_agent: str | None = None,
+        headers: dict[str, str] | None = None,
+        cafile: str | None = None,
         # RetryableMixin params
         retry_max: int = DEFAULT_RETRY_MAX,
         retry_delay: float = DEFAULT_RETRY_DELAY,

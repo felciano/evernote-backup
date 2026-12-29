@@ -1,25 +1,22 @@
-from typing import Optional
-
 import click
 from evernote.edam.userstore.ttypes import AuthenticationResult
 
-from evernote_backup.cli_app_auth_oauth import prompt_ota
 from evernote_backup.cli_app_util import (
-    ProgramTerminatedError,
     get_api_data,
     is_output_to_terminal,
 )
+from evernote_backup.errors import EvernoteAuthError, ProgramTerminatedError
 from evernote_backup.evernote_client_auth import EvernoteClientAuth
-from evernote_backup.evernote_client_util import EvernoteAuthError
+from evernote_backup.evernote_client_util import require
 
 
 def get_auth_client(
     backend: str,
     network_retry_count: int,
-    cafile: Optional[str],
-    custom_api_data: Optional[str],
+    cafile: str | None,
+    custom_api_data: str | None,
 ) -> EvernoteClientAuth:
-    key, secret = get_api_data(backend, custom_api_data)
+    key, secret = get_api_data(custom_api_data)
 
     return EvernoteClientAuth(
         consumer_key=key,
@@ -31,8 +28,8 @@ def get_auth_client(
 
 
 def prompt_credentials(
-    user: Optional[str],
-    password: Optional[str],
+    user: str | None,
+    password: str | None,
 ) -> tuple[str, str]:
     if not is_output_to_terminal() and not all([user, password]):
         raise ProgramTerminatedError("--user and --password are required!")
@@ -46,12 +43,12 @@ def prompt_credentials(
 
 
 def evernote_login_password(
-    auth_user: Optional[str],
-    auth_password: Optional[str],
+    auth_user: str | None,
+    auth_password: str | None,
     backend: str,
     network_retry_count: int,
-    cafile: Optional[str],
-    custom_api_data: Optional[str],
+    cafile: str | None,
+    custom_api_data: str | None,
 ) -> str:
     auth_user, auth_password = prompt_credentials(auth_user, auth_password)
 
@@ -70,19 +67,31 @@ def evernote_login_password(
     if auth_res.secondFactorRequired:
         auth_res = handle_two_factor_auth(
             auth_client,
-            auth_res.authenticationToken,
-            auth_res.secondFactorDeliveryHint,
+            require(auth_res.authenticationToken),
+            # Hint is display-only; server may omit it.
+            auth_res.secondFactorDeliveryHint or "",
         )
 
-    return str(auth_res.authenticationToken)
+    return require(auth_res.authenticationToken)
 
 
 def handle_two_factor_auth(
     auth_client: EvernoteClientAuth, token: str, delivery_hint: str
 ) -> AuthenticationResult:
-    ota_code = prompt_ota(delivery_hint)
+    ota_code = _prompt_ota(delivery_hint)
 
     try:
         return auth_client.two_factor_auth(token, ota_code)
     except EvernoteAuthError as e:
         raise ProgramTerminatedError(e)
+
+
+def _prompt_ota(delivery_hint: str) -> str:
+    if not is_output_to_terminal():
+        raise ProgramTerminatedError("Two-factor authentication requires user input!")
+
+    one_time_hint = ""
+    if delivery_hint:
+        one_time_hint = f" ({delivery_hint})"
+
+    return str(click.prompt(f"Enter one-time code{one_time_hint}"))

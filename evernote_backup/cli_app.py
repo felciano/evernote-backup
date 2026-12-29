@@ -1,7 +1,6 @@
 import logging
 from pathlib import Path
 from ssl import SSLError
-from typing import Optional
 
 from evernote_backup.cli_app_auth import (
     get_auth_token,
@@ -15,32 +14,40 @@ from evernote_backup.cli_app_storage import (
     raise_on_old_database_version,
 )
 from evernote_backup.cli_app_util import (
+    parse_guid,
+)
+from evernote_backup.config import CURRENT_DB_VERSION
+from evernote_backup.errors import (
     DatabaseCorruptError,
     DatabaseEmptyError,
     ProgramTerminatedError,
+    WrongAuthUserError,
 )
-from evernote_backup.config import CURRENT_DB_VERSION
 from evernote_backup.evernote_client_util_ssl import log_ssl_debug_info
 from evernote_backup.note_checker import NoteChecker
 from evernote_backup.note_exporter import NoteExporter
 from evernote_backup.note_lister import NoteLister
-from evernote_backup.note_synchronizer import NoteSynchronizer, WrongAuthUserError
+from evernote_backup.note_synchronizer import NoteSynchronizer
+from evernote_backup.token_util import resolve_auth_token
 
 logger = logging.getLogger(__name__)
 
 
 def init_db(
     database: Path,
-    auth_user: Optional[str],
-    auth_password: Optional[str],
+    auth_user: str | None,
+    auth_password: str | None,
     auth_oauth_port: int,
     auth_oauth_host: str,
-    auth_token: Optional[str],
+    auth_token: str | None,
     force: bool,
     backend: str,
     network_retry_count: int,
     use_system_ssl_ca: bool,
-    custom_api_data: Optional[str],
+    custom_api_data: str | None,
+    oauth_method: str = "desktop",
+    oauth_en_user: str | None = None,
+    oauth_en_config_dir: Path | None = None,
 ) -> None:
     if not force:
         raise_on_existing_database(database)
@@ -55,15 +62,20 @@ def init_db(
             network_retry_count=network_retry_count,
             use_system_ssl_ca=use_system_ssl_ca,
             custom_api_data=custom_api_data,
+            oauth_method=oauth_method,
+            oauth_en_user=oauth_en_user,
+            oauth_en_config_dir=oauth_en_config_dir,
         )
 
+    auth_resolved = resolve_auth_token(auth_token)
+
     note_client = get_sync_client(
-        auth_token=auth_token,
+        auth_token=auth_resolved.monolith_token,
+        jwt_token=auth_resolved.jwt_token,
         backend=backend,
         network_error_retry_count=network_retry_count,
         use_system_ssl_ca=use_system_ssl_ca,
         max_chunk_results=1,
-        is_jwt_needed=False,
     )
 
     storage = initialize_storage(database, force)
@@ -72,24 +84,29 @@ def init_db(
 
     storage.config.set_config_value("DB_VERSION", str(CURRENT_DB_VERSION))
     storage.config.set_config_value("USN", "0")
-    storage.config.set_config_value("auth_token", auth_token)
+    storage.config.set_config_value("auth_token", auth_resolved.auth_for_storage)
     storage.config.set_config_value("user", new_user)
     storage.config.set_config_value("backend", backend)
     storage.config.set_config_value("last_connection_tasks", "0")
+    storage.config.set_config_value("last_connection_shared_notes", "0")
+    storage.notebooks.ensure_shared_with_me_notebook()
 
     logger.info(f"Successfully initialized database for {new_user}!")
 
 
 def reauth(
     database: Path,
-    auth_user: Optional[str],
-    auth_password: Optional[str],
+    auth_user: str | None,
+    auth_password: str | None,
     auth_oauth_port: int,
     auth_oauth_host: str,
-    auth_token: Optional[str],
+    auth_token: str | None,
     network_retry_count: int,
     use_system_ssl_ca: bool,
-    custom_api_data: Optional[str],
+    custom_api_data: str | None,
+    oauth_method: str = "desktop",
+    oauth_en_user: str | None = None,
+    oauth_en_config_dir: Path | None = None,
 ) -> None:
     storage = get_storage(database)
 
@@ -107,14 +124,19 @@ def reauth(
             network_retry_count=network_retry_count,
             use_system_ssl_ca=use_system_ssl_ca,
             custom_api_data=custom_api_data,
+            oauth_method=oauth_method,
+            oauth_en_user=oauth_en_user,
+            oauth_en_config_dir=oauth_en_config_dir,
         )
 
+    auth_resolved = resolve_auth_token(auth_token)
+
     note_client = get_sync_client(
-        auth_token=auth_token,
+        auth_token=auth_resolved.monolith_token,
+        jwt_token=auth_resolved.jwt_token,
         backend=backend,
         network_error_retry_count=network_retry_count,
         max_chunk_results=1,
-        is_jwt_needed=False,
         use_system_ssl_ca=use_system_ssl_ca,
     )
 
@@ -126,7 +148,7 @@ def reauth(
             " Each user must use a different database file."
         )
 
-    storage.config.set_config_value("auth_token", auth_token)
+    storage.config.set_config_value("auth_token", auth_resolved.auth_for_storage)
 
     logger.info(f"Successfully refreshed auth token for {local_user}!")
 
@@ -138,8 +160,7 @@ def sync(
     download_cache_memory_limit: int,
     network_retry_count: int,
     use_system_ssl_ca: bool,
-    include_tasks: bool,
-    token: Optional[str],
+    token: str | None,
 ) -> None:
     storage = get_storage(database)
 
@@ -148,15 +169,29 @@ def sync(
     backend = storage.config.get_config_value("backend")
     auth_token = token or storage.config.get_config_value("auth_token")
 
-    is_jwt_needed = include_tasks
+    auth_resolved = resolve_auth_token(auth_token)
+
+    # Persist refreshed OAuth bundle when using stored credentials (not one-off --token).
+    if auth_resolved.updated and not token:
+        storage.config.set_config_value("auth_token", auth_resolved.auth_for_storage)
+        logger.info("Stored refreshed OAuth2 token bundle in the database.")
+
+    # Tasks/reminders and single-note shares use the new sync API (JWT required).
+    is_v2_api_enabled = auth_resolved.jwt_token is not None
+    if backend == "evernote" and not is_v2_api_enabled:
+        logger.warning(
+            "Tasks, reminders, and single-note shares will not be synced because this"
+            " database has no OAuth2 credentials. Run 'evernote-backup reauth'"
+            " to enable tasks, reminders, and single-note shares sync."
+        )
 
     note_client = get_sync_client(
-        auth_token=auth_token,
+        auth_token=auth_resolved.monolith_token,
+        jwt_token=auth_resolved.jwt_token,
         backend=backend,
         network_error_retry_count=network_retry_count,
         use_system_ssl_ca=use_system_ssl_ca,
         max_chunk_results=max_chunk_results,
-        is_jwt_needed=is_jwt_needed,
     )
 
     note_synchronizer = NoteSynchronizer(
@@ -164,7 +199,7 @@ def sync(
         storage,
         max_download_workers,
         download_cache_memory_limit,
-        include_tasks,
+        is_v2_api_enabled,
     )
 
     try:
@@ -277,7 +312,7 @@ def manage_check(
 
 def manage_list(
     database: Path,
-    notebook: Optional[str],
+    notebook: str | None,
     is_list_all: bool,
 ) -> None:
     storage = get_storage(database)
@@ -287,3 +322,115 @@ def manage_list(
     checker = NoteLister(storage, notebook, is_list_all)
 
     checker.list_notebooks()
+
+
+def manage_blacklist(
+    database: Path,
+    add_note_id: tuple[str, ...],
+    del_note_id: tuple[str, ...],
+    add_notebook_id: tuple[str, ...],
+    del_notebook_id: tuple[str, ...],
+    reset_notes: bool,
+    reset_notebooks: bool,
+) -> None:
+    storage = get_storage(database)
+
+    raise_on_old_database_version(storage)
+
+    has_changes = any(
+        (
+            add_note_id,
+            del_note_id,
+            add_notebook_id,
+            del_notebook_id,
+            reset_notes,
+            reset_notebooks,
+        )
+    )
+
+    if not has_changes:
+        _list_blacklist(storage)
+        return
+
+    # Validate all GUIDs before applying any changes.
+    del_notes = _parse_guids(del_note_id)
+    del_notebooks = _parse_guids(del_notebook_id)
+    add_notes = _parse_guids(add_note_id)
+    add_notebooks = _parse_guids(add_notebook_id)
+
+    if reset_notes:
+        storage.config.set_blacklist_notes([])
+        logger.info("Cleared blacklisted notes.")
+
+    if reset_notebooks:
+        storage.config.set_blacklist_notebooks([])
+        logger.info("Cleared blacklisted notebooks.")
+
+    notes = storage.config.get_blacklist_notes()
+    notebooks = storage.config.get_blacklist_notebooks()
+
+    for note_id in del_notes:
+        if note_id in notes:
+            notes = [n for n in notes if n != note_id]
+            logger.info(f"Removed note [{note_id}] from blacklist.")
+        else:
+            logger.warning(f"Note [{note_id}] is not blacklisted.")
+
+    for notebook_id in del_notebooks:
+        if notebook_id in notebooks:
+            notebooks = [n for n in notebooks if n != notebook_id]
+            logger.info(f"Removed notebook [{notebook_id}] from blacklist.")
+        else:
+            logger.warning(f"Notebook [{notebook_id}] is not blacklisted.")
+
+    for note_id in add_notes:
+        if note_id in notes:
+            logger.warning(f"Note [{note_id}] is already blacklisted.")
+        else:
+            notes.append(note_id)
+            logger.info(f"Added note [{note_id}] to blacklist.")
+
+    for notebook_id in add_notebooks:
+        if notebook_id in notebooks:
+            logger.warning(f"Notebook [{notebook_id}] is already blacklisted.")
+        else:
+            notebooks.append(notebook_id)
+            logger.info(f"Added notebook [{notebook_id}] to blacklist.")
+
+    storage.config.set_blacklist_notes(notes)
+    storage.config.set_blacklist_notebooks(notebooks)
+
+
+def _parse_guids(values: tuple[str, ...]) -> list[str]:
+    parsed: list[str] = []
+
+    for value in values:
+        try:
+            parsed.append(parse_guid(value))
+        except ValueError as e:
+            raise ProgramTerminatedError(str(e)) from e
+
+    return parsed
+
+
+def _list_blacklist(storage) -> None:
+    notes = storage.config.get_blacklist_notes()
+    notebooks = storage.config.get_blacklist_notebooks()
+
+    if not notes and not notebooks:
+        logger.info("Blacklist is empty.")
+        return
+
+    logger.info("Blacklisted notes:")
+    if notes:
+        for note_id in notes:
+            logger.info(f"- {note_id}")
+    else:
+        logger.info("- (none)")
+
+    logger.info("Blacklisted notebooks:")
+    if notebooks:
+        for notebook_id in notebooks:
+            logger.info(f"- {notebook_id}")
+    else:
+        logger.info("- (none)")

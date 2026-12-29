@@ -1,22 +1,22 @@
 import json
 import platform
 import uuid
-from collections.abc import Iterator
-from typing import Optional
+from collections.abc import Iterator, Sequence
 
 from evernote.edam.error.ttypes import (
-    EDAMErrorCode,
     EDAMSystemException,
     EDAMUserException,
 )
 from evernote.edam.userstore.constants import EDAM_VERSION_MAJOR, EDAM_VERSION_MINOR
 from requests_sse import EventSource, MessageEvent
 
+from evernote_backup.config_defaults import EVERNOTE_API_SYNC_DOWNLOAD_URL
+from evernote_backup.errors import EvernoteAuthError
 from evernote_backup.evernote_client_api_http import (
     NoteStoreClientRetryable,
     UserStoreClientRetryable,
 )
-from evernote_backup.evernote_client_util import EvernoteAuthError, raise_auth_error
+from evernote_backup.evernote_client_util import raise_auth_error, require
 from evernote_backup.evernote_types import EvernoteEntityType
 from evernote_backup.token_util import EvernoteToken
 
@@ -51,14 +51,15 @@ class EvernoteClient(EvernoteClientBase):
     def __init__(
         self,
         backend: str,
-        token: Optional[str] = None,
+        token: str | None = None,
         network_error_retry_count: int = 5,
-        cafile: Optional[str] = None,
+        cafile: str | None = None,
+        jwt_token: str | None = None,
     ) -> None:
         super().__init__(backend=backend)
 
-        self.token: Optional[EvernoteToken] = None
-        self.shard: Optional[str] = None
+        self.token: EvernoteToken | None = None
+        self.shard: str | None = None
 
         if token:
             self.token = EvernoteToken.from_string(token)
@@ -67,8 +68,9 @@ class EvernoteClient(EvernoteClientBase):
         self.network_error_retry_count = network_error_retry_count
         self.cafile = cafile
 
-        self._user: Optional[str] = None
-        self._token_jwt: Optional[str] = None
+        self._user: str | None = None
+        # OAuth2 access_token for new API (tasks). Provided by caller after refresh.
+        self._token_jwt: str | None = jwt_token
 
     def check_version(self) -> bool:
         return self.user_store.checkVersion(
@@ -102,12 +104,18 @@ class EvernoteClient(EvernoteClientBase):
     @property
     def user(self) -> str:
         if self._user is None:
-            self._user = self.user_store.getUser().username
+            self._user = require(self.user_store.getUser().username)
         return self._user
+
+    @property
+    def user_id(self) -> int:
+        if self.token is None:
+            raise EvernoteAuthError("Accessed user_id before providing token")
+        return self.token.user_id
 
     def get_note_store(
         self,
-        shard: Optional[str] = None,
+        shard: str | None = None,
     ) -> "NoteStoreClientRetryable":
         token = str(self.token) if self.token else ""
         shard = shard if shard else self.shard
@@ -121,23 +129,11 @@ class EvernoteClient(EvernoteClientBase):
             cafile=self.cafile,
         )
 
-    def refresh_jwt_token(self) -> None:
-        try:
-            self._token_jwt = self.user_store.getNAPAccessToken()
-        except (EDAMUserException, EDAMSystemException) as e:
-            if e.errorCode == EDAMErrorCode.PERMISSION_DENIED:
-                raise EvernoteAuthError(
-                    "This auth token does not have permission to use the new Evernote API."
-                    " Please refer to readme file (Tasks section) for more information:"
-                    " https://github.com/vzhd1701/evernote-backup#tasks"
-                )
-            raise_auth_error(e)
-            raise
-
-    def iter_sync_events(self, last_connection: int) -> Iterator[MessageEvent]:
-        if not self._token_jwt:
-            self.refresh_jwt_token()
-
+    def iter_sync_events(
+        self,
+        last_connection: int,
+        entity_filter: Sequence[EvernoteEntityType],
+    ) -> Iterator[MessageEvent]:
         headers = {
             "User-Agent": self.user_agent,
             "x-feature-version": "4",
@@ -147,10 +143,9 @@ class EvernoteClient(EvernoteClientBase):
 
         connection_id = uuid.uuid4()
 
-        entity_filter = [EvernoteEntityType.TASK, EvernoteEntityType.REMINDER]
         entity_filter_arg = json.dumps(entity_filter, separators=(",", ":"))
 
-        url = f"https://api.evernote.com/sync/v1/download?lastConnection={last_connection}&connectionId={connection_id}&entityFilter={entity_filter_arg}"
+        url = f"{EVERNOTE_API_SYNC_DOWNLOAD_URL}?lastConnection={last_connection}&connectionId={connection_id}&entityFilter={entity_filter_arg}"
 
         with EventSource(url, timeout=30, headers=headers) as event_source:
             yield from event_source

@@ -1,14 +1,20 @@
 import base64
 import sys
-from datetime import datetime, timedelta, timezone
-from typing import Optional
+from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
+
+BINARY_LINE_WIDTH = 120
+
+# 120 base64 characters encode exactly 90 source bytes, so a chunk boundary
+# always lands on a line boundary and chunks can be emitted independently.
+BINARY_CHUNK_SIZE = 90 * 4096
 
 
 def fmt_utcfromtimestamp(timestamp: int) -> datetime:
-    return datetime.fromtimestamp(timestamp, tz=timezone.utc)
+    return datetime.fromtimestamp(timestamp, tz=UTC)
 
 
-def fmt_time(timestamp: Optional[int]) -> Optional[str]:
+def fmt_time(timestamp: int | None) -> str | None:
     if timestamp is None:
         return timestamp
 
@@ -25,16 +31,32 @@ def fmt_time(timestamp: Optional[int]) -> Optional[str]:
     return date.strftime(f"{date.year:04}%m%dT%H%M%SZ")
 
 
+def iter_binary(binary_data: bytes) -> Iterator[str]:
+    """Emit the base64 body chunk by chunk.
+
+    Encoding a resource in one go costs several times its size in intermediate
+    strings, which is the dominant memory peak of an export.
+    """
+    yield "\n"
+
+    for offset in range(0, len(binary_data), BINARY_CHUNK_SIZE):
+        if offset:
+            yield "\n"
+
+        encoded = base64.b64encode(
+            binary_data[offset : offset + BINARY_CHUNK_SIZE]
+        ).decode()
+
+        yield _slice_str(encoded, BINARY_LINE_WIDTH)
+
+    yield "\n      "
+
+
 def fmt_binary(binary_data: bytes) -> str:
-    slice_width = 120
-    return (
-        "\n"
-        + _slice_str(base64.b64encode(binary_data).decode(), slice_width)
-        + "\n      "
-    )
+    return "".join(iter_binary(binary_data))
 
 
-def fmt_content(content_body: Optional[str]) -> Optional[str]:
+def fmt_content(content_body: str | None) -> str | None:
     if content_body is None:
         return content_body
 
@@ -44,6 +66,12 @@ def fmt_content(content_body: Optional[str]) -> Optional[str]:
     if body.startswith("<?xml") and body.find(">") != -1:
         content_start = body.find(">") + 1
         body = body[content_start:].strip()
+
+    # A CDATA section cannot be escaped from within, so a literal "]]>" in the
+    # body has to be split across two sections, or it would terminate the
+    # section early and spill the rest of the note out as markup.
+    # https://www.w3.org/TR/xml/#sec-cdata-sect
+    body = body.replace("]]>", "]]]]><![CDATA[>")
 
     return (
         f"\n      "
@@ -65,7 +93,7 @@ def _get_max_timestamp() -> int:  # pragma: no cover
     try:
         return int(datetime.max.timestamp())
     except (OverflowError, ValueError, OSError):
-        is_64bits = sys.maxsize > 2**32  # noqa: WPS114
+        is_64bits = sys.maxsize > 2**32
         return int(
             datetime(
                 3000,
@@ -75,7 +103,7 @@ def _get_max_timestamp() -> int:  # pragma: no cover
                 59,
                 59,
                 999999,
-                tzinfo=timezone.utc,
+                tzinfo=UTC,
             ).timestamp()
             if is_64bits
             else datetime(
@@ -86,14 +114,14 @@ def _get_max_timestamp() -> int:  # pragma: no cover
                 59,
                 59,
                 999999,
-                tzinfo=timezone.utc,
+                tzinfo=UTC,
             ).timestamp()
         )
 
 
 # https://stackoverflow.com/a/42936293/13100286
 # https://howardhinnant.github.io/date_algorithms.html#civil_from_days
-def _date_from_future(timestamp: int) -> datetime:  # noqa: WPS210
+def _date_from_future(timestamp: int) -> datetime:
     z = timestamp // 86400 + 719468
     era = (z if z >= 0 else z - 146096) // 146097
     doe = z - era * 146097
@@ -115,7 +143,7 @@ def _date_from_future(timestamp: int) -> datetime:  # noqa: WPS210
             hour=day_time.hour,
             minute=day_time.minute,
             second=day_time.second,
-            tzinfo=timezone.utc,
+            tzinfo=UTC,
         )
     except (OverflowError, ValueError, OSError):
         return datetime.max

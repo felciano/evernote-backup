@@ -1,4 +1,9 @@
 API_DATA_YINXIANG = b"WFgyaS4uNmJ4bWN+OHp2ZTEpbGtvNDg6MW0wPmM9ZmFn"
-API_DATA_EVERNOTE = b"eW91c3V3dn9mYjF2az48bzM7Pm4wZzdlZzpk"
+MCP_NAME = "Evernote Backup"
 
-CURRENT_DB_VERSION = 6
+CURRENT_DB_VERSION = 7
+
+# Local synthetic notebook for notes shared individually with the user.
+# Remote notebook shares continue to use Linked Notebooks (EDAM).
+SHARED_WITH_ME_NOTEBOOK_GUID = "a0000000-0000-4000-8000-000000000001"
+SHARED_WITH_ME_NOTEBOOK_NAME = "Shared with me"

@@ -1,9 +1,10 @@
+import datetime
 import logging
 import logging.config
 import sys
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 from evernote.edam.type.ttypes import Note, Notebook
 
@@ -24,7 +25,7 @@ class LevelPrefixFormatter(logging.Formatter):
         return f"{record.levelname}: {formatted_message}"
 
 
-def init_logging(log_level: str, log_file: Optional[Path] = None) -> None:
+def init_logging(log_level: str, log_file: Path | None = None) -> None:
     main_logger = "evernote_backup"
 
     format_short = "%(message)s"
@@ -38,31 +39,24 @@ def init_logging(log_level: str, log_file: Optional[Path] = None) -> None:
     else:
         console_formatter = {"format": format_long}
 
-    config: dict[str, Any] = {
-        "version": 1,
-        "disable_existing_loggers": False,
-        "formatters": {
-            "console": console_formatter,
-            "file": {"format": format_long},
-        },
-        "handlers": {
-            "console": {
-                "class": "logging.StreamHandler",
-                "level": log_level,
-                "formatter": "console",
-            }
-        },
-        "loggers": {
-            main_logger: {
-                "level": log_level,
-                "handlers": ["console"],
-                "propagate": IS_TESTING,
-            }
-        },
+    handlers: dict[str, Any] = {
+        "console": {
+            "class": "logging.StreamHandler",
+            "level": log_level,
+            "formatter": "console",
+        }
+    }
+    logger_handlers: list[str] = ["console"]
+    loggers: dict[str, Any] = {
+        main_logger: {
+            "level": log_level,
+            "handlers": logger_handlers,
+            "propagate": IS_TESTING,
+        }
     }
 
     if log_file:
-        config["handlers"]["file"] = {
+        handlers["file"] = {
             "class": "logging.FileHandler",
             "level": log_level,
             "formatter": "file",
@@ -70,7 +64,18 @@ def init_logging(log_level: str, log_file: Optional[Path] = None) -> None:
             "encoding": "utf-8",
             "delay": True,
         }
-        config["loggers"][main_logger]["handlers"].append("file")
+        logger_handlers.append("file")
+
+    config: dict[str, Any] = {
+        "version": 1,
+        "disable_existing_loggers": False,
+        "formatters": {
+            "console": console_formatter,
+            "file": {"format": format_long},
+        },
+        "handlers": handlers,
+        "loggers": loggers,
+    }
 
     logging.config.dictConfig(config)
 
@@ -106,3 +111,10 @@ def get_time_txt(seconds: int) -> str:
         return time.strftime("%M:%S", time.gmtime(seconds))
 
     return time.strftime("0:%S", time.gmtime(seconds))
+
+
+def get_time_from_now_txt(seconds: int) -> str:
+    current_time = datetime.datetime.now(datetime.UTC).astimezone()
+    restart_time = current_time + datetime.timedelta(seconds=seconds)
+
+    return restart_time.strftime("%Y-%m-%d %H:%M:%S")
